@@ -22,6 +22,10 @@ client/node_modules/
 client/dist/
 client/.vite/
 
+# Binaries (download separately)
+cloudflared.exe
+cloudflared-windows-amd64.exe
+
 # OS
 .DS_Store
 Thumbs.db
