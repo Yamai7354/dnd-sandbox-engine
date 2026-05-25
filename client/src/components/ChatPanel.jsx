@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, User, Server } from 'lucide-react';
 
-const API = 'http://127.0.0.1:8000';
+const API = '';
 
 export default function ChatPanel() {
   const [messages, setMessages] = useState([

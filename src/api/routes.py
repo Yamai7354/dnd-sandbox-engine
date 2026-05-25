@@ -2,9 +2,11 @@ import os
 import random
 import uuid
 from typing import Optional
+from pathlib import Path
 from fastapi import FastAPI, APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import asyncio
 import json
@@ -1507,3 +1509,8 @@ def list_slots():
 
 
 app.include_router(router, prefix="/api")
+
+# Serve built React frontend — only mounts if the dist folder exists
+_DIST = Path(__file__).parent.parent.parent / "client" / "dist"
+if _DIST.exists():
+    app.mount("/", StaticFiles(directory=_DIST, html=True), name="frontend")

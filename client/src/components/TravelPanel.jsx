@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { MapPin, Navigation, Clock, Swords, Compass } from 'lucide-react';
 
-const API = 'http://127.0.0.1:8000';
+const API = '';
 
 const DEST_TYPES = ['settlement', 'dungeon', 'wilderness', 'ruins', 'temple', 'forest', 'mountain'];
 

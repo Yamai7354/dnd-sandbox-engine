@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Map, Navigation } from 'lucide-react';
 
-const API = 'http://127.0.0.1:8000';
+const API = '';
 
 export default function DynamicMap() {
   const [markers, setMarkers] = useState([]);

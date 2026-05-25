@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Bell, CheckCircle, AlertTriangle, X } from 'lucide-react';
 
-const WS_URL = 'ws://127.0.0.1:8000/api/ws/state';
+const WS_URL = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws/state`;
 const TOAST_DURATION = 5000;
 
 const ICONS = {
