@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+discord.py
+openai
+watchdog
+python-dotenv
+sqlalchemy
+pydantic
+httpx
+neo4j

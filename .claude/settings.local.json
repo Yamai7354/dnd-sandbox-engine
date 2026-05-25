@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv/Scripts/python.exe -c \"import sys; sys.path.insert\\(0, 'src'\\); from core.database import WorldEntityData; print\\('DB OK'\\); from core.game_persistence import load_inventory; print\\('Persistence OK'\\); from core.interview import start_session, INTERVIEW_STEPS; print\\('Interview OK'\\); from core.world_state.snapshot import SnapshotManager; print\\('Snapshot OK'\\)\")"
+    ]
+  }
+}
