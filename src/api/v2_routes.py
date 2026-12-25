@@ -1,0 +1,391 @@
+"""Modular v2 API routes: custom RuleSets, streaming DM Pipeline v2, clocks, undo, speech, export."""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from core.ai_clients import DecisionClient, EmbeddingClient, RerankClient
+from core.campaign_state import (
+    DynamicClock,
+    build_unified_snapshot,
+    load_clocks,
+    pop_undo_snapshot,
+    push_undo_snapshot,
+    save_clocks,
+)
+from core.database import add_chat_message, get_recent_history
+from core.dm_pipeline_v2 import DMPipelineV2
+from core.game_persistence import (
+    _load,
+    _upsert,
+    load_character,
+    load_mechanic_events,
+    record_mechanic_event,
+)
+from core.ruleset import (
+    PRESET_RULESETS,
+    RuleSet,
+    apply_rule_patch,
+    get_preset_ruleset,
+    roll_check,
+)
+from core.speech import SpeechService
+
+_RULESET_KEY = "active_ruleset"
+
+
+class ProposePatchBody(BaseModel):
+    request: str
+
+
+class RollBody(BaseModel):
+    label: str = "Check"
+    modifier: int = 0
+    dc: int | None = None
+    advantage: str | None = None
+
+
+class TickBody(BaseModel):
+    amount: int = 1
+
+
+class StreamTurnBody(BaseModel):
+    message: str
+    player_id: str = "player_1"
+    roll_check: bool = False
+    modifier: int = 0
+    dc: int | None = None
+    advantage: str | None = None
+    memory_snippets: list[str] = []
+
+
+class SessionZeroBody(BaseModel):
+    world_idea: str
+    style: str = "balanced adventure"
+
+
+class TtsRequest(BaseModel):
+    text: str
+    voice_id: str | None = None
+    emotion: str | None = None
+    cues: list[str] | None = None
+
+
+def _check_invite_token(request: Request) -> None:
+    """Lightweight single-token guard ONLY when DND_INVITE_TOKEN is configured (public tunnel)."""
+    required = os.getenv("DND_INVITE_TOKEN", "").strip()
+    if not required:
+        return
+    provided = (
+        request.headers.get("x-dnd-token")
+        or request.query_params.get("token")
+        or ""
+    ).strip()
+    if provided != required:
+        raise HTTPException(status_code=401, detail="Invalid or missing invite token.")
+
+
+def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
+    router = APIRouter(prefix="/api/v2", tags=["v2"])
+    pipeline = DMPipelineV2(
+        llm_router=llm_router,
+        decision_client=DecisionClient(),
+        embed_client=EmbeddingClient(),
+        rerank_client=RerankClient(),
+    )
+    speech = SpeechService()
+
+    def _get_ruleset() -> RuleSet:
+        raw = _load(db, _RULESET_KEY)
+        if isinstance(raw, dict):
+            try:
+                return RuleSet.model_validate(raw)
+            except Exception:
+                pass
+        return get_preset_ruleset("dnd_5e_lite")
+
+    def _save_ruleset(rs: RuleSet) -> RuleSet:
+        _upsert(db, _RULESET_KEY, rs.model_dump())
+        return rs
+
+    def _load_player() -> tuple[int, str]:
+        return int(_load(db, "player_gold", 0) or 0), str(_load(db, "player_location", "Starting Area") or "Starting Area")
+
+    def _snapshot(player_id: str = "player_1") -> str:
+        char = load_character(db)
+        gold, loc = _load_player()
+        equipped = {
+            item.slot: item.name
+            for item in inventory_engine.items
+            if getattr(item, "equipped", False) and getattr(item, "slot", None)
+        }
+        return build_unified_snapshot(
+            character=char,
+            inventory={"gold": gold, "equipped": equipped},
+            location=loc,
+            clocks=load_clocks(db),
+            mechanic_events=load_mechanic_events(db),
+            player_id=player_id,
+        )
+
+    # ── RuleSets ─────────────────────────────────────────────────────────────
+
+    @router.get("/rulesets/presets")
+    async def list_presets():
+        return {"presets": [rs.model_dump() for rs in PRESET_RULESETS.values()]}
+
+    @router.get("/ruleset")
+    async def get_active_ruleset():
+        return _get_ruleset().model_dump()
+
+    @router.put("/ruleset")
+    async def set_active_ruleset(body: dict[str, Any], request: Request):
+        _check_invite_token(request)
+        if "preset_id" in body and len(body) == 1:
+            rs = get_preset_ruleset(str(body["preset_id"]))
+        else:
+            rs = RuleSet.model_validate(body)
+        _save_ruleset(rs)
+        return rs.model_dump()
+
+    @router.post("/ruleset/patch")
+    async def patch_active_ruleset(body: dict[str, Any], request: Request):
+        _check_invite_token(request)
+        current = _get_ruleset()
+        push_undo_snapshot(db, "RuleSet change", {_RULESET_KEY: current.model_dump()})
+        updated = apply_rule_patch(current, body)
+        _save_ruleset(updated)
+        record_mechanic_event(db, "rule_change", f"Rules Updated: {updated.name}", f"Core: {updated.core_roll}, stakes: {updated.stakes}", body)
+        return updated.model_dump()
+
+    @router.post("/ruleset/propose")
+    async def propose_ruleset_patch(body: ProposePatchBody, request: Request):
+        _check_invite_token(request)
+        current = _get_ruleset()
+        patch = await pipeline.propose_rule_patch(body.request, current)
+        preview = apply_rule_patch(current, patch)
+        return {"patch": patch, "preview": preview.model_dump()}
+
+    # ── Server-Side Dice / Check Resolver ────────────────────────────────────
+
+    @router.post("/roll")
+    async def perform_roll(body: RollBody, request: Request):
+        _check_invite_token(request)
+        adv = body.advantage if body.advantage in ("advantage", "disadvantage") else None
+        outcome = roll_check(_get_ruleset(), modifier=body.modifier, dc=body.dc, advantage=adv)
+        record_mechanic_event(db, "dice_roll", body.label, outcome.summary, outcome.model_dump())
+        return outcome.model_dump()
+
+    # ── Dynamic Clocks ───────────────────────────────────────────────────────
+
+    @router.get("/clocks")
+    async def list_clocks():
+        return {"clocks": [c.model_dump() for c in load_clocks(db)]}
+
+    @router.post("/clocks")
+    async def create_clock(clock: DynamicClock, request: Request):
+        _check_invite_token(request)
+        clocks = load_clocks(db)
+        clocks.append(clock)
+        save_clocks(db, clocks)
+        return clock.model_dump()
+
+    @router.post("/clocks/{clock_id}/tick")
+    async def tick_clock(clock_id: str, body: TickBody, request: Request):
+        _check_invite_token(request)
+        clocks = load_clocks(db)
+        for c in clocks:
+            if c.id == clock_id:
+                just_triggered = c.tick(body.amount)
+                save_clocks(db, clocks)
+                if just_triggered:
+                    record_mechanic_event(
+                        db,
+                        "clock_triggered",
+                        f"Clock Filled: {c.label}",
+                        c.consequence or f"{c.label} reached {c.filled}/{c.segments}.",
+                        c.model_dump(),
+                    )
+                return {"clock": c.model_dump(), "triggered": just_triggered}
+        raise HTTPException(status_code=404, detail=f"Clock {clock_id} not found.")
+
+    @router.delete("/clocks/{clock_id}")
+    async def delete_clock(clock_id: str, request: Request):
+        _check_invite_token(request)
+        clocks = [c for c in load_clocks(db) if c.id != clock_id]
+        save_clocks(db, clocks)
+        return {"ok": True}
+
+    # ── Streaming DM Pipeline v2 ─────────────────────────────────────────────
+
+    @router.post("/dm/turn/stream")
+    async def dm_turn_stream(body: StreamTurnBody, request: Request):
+        _check_invite_token(request)
+        ruleset = _get_ruleset()
+        intent = await pipeline.classify_intent(body.message)
+        roll_outcome = None
+        if body.roll_check:
+            adv = body.advantage if body.advantage in ("advantage", "disadvantage") else None
+            roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=body.dc, advantage=adv)
+            record_mechanic_event(db, "dice_roll", f"{intent.title()} Check", roll_outcome.summary, roll_outcome.model_dump())
+
+        push_undo_snapshot(
+            db,
+            f"Turn: {body.message[:40]}",
+            {"clocks": [c.model_dump() for c in load_clocks(db)]},
+        )
+        recalled = await pipeline.rerank_context(body.message, body.memory_snippets, top_n=6)
+        recent = get_recent_history(db, limit=10)
+        history_text = "\n".join(f"{m.role}: {m.content}" for m in recent)
+        snapshot = _snapshot(player_id=body.player_id)
+
+        async def _sse():
+            meta = {"type": "meta", "intent": intent, "roll": roll_outcome.model_dump() if roll_outcome else None}
+            yield f"data: {json.dumps(meta)}\n\n"
+            collected: list[str] = []
+            try:
+                async for tok in pipeline.stream_turn(
+                    ruleset=ruleset,
+                    state_snapshot=snapshot,
+                    recalled_snippets=recalled,
+                    history_text=history_text,
+                    player_input=body.message,
+                    intent=intent,
+                    roll_outcome=roll_outcome,
+                ):
+                    collected.append(tok)
+                    yield f"data: {json.dumps({'type': 'token', 'text': tok})}\n\n"
+            except Exception as exc:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+                return
+
+            full_reply = "".join(collected).strip()
+            add_chat_message(db, "user", body.message)
+            add_chat_message(db, "assistant", full_reply)
+            chips = await pipeline.suggest_actions(full_reply, ruleset)
+            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips})}\n\n"
+
+        return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    @router.post("/dm/recap")
+    async def dm_recap(request: Request):
+        _check_invite_token(request)
+        ruleset = _get_ruleset()
+        recent = get_recent_history(db, limit=16)
+        if not recent:
+            return {"recap": "Your story hasn't begun yet. Start Session Zero or tell the DM where you begin."}
+        history_text = "\n".join(f"{m.role}: {m.content}" for m in recent)
+        char = load_character(db) or {}
+        recap = await pipeline.generate_recap(history_text, ruleset, char.get("name", ""))
+        return {"recap": recap}
+
+    @router.post("/dm/session-zero")
+    async def session_zero_pitch(body: SessionZeroBody, request: Request):
+        _check_invite_token(request)
+        ruleset = _get_ruleset()
+        pitch = await pipeline.pitch_session_zero(
+            world_idea=body.world_idea,
+            style=body.style,
+            ruleset=ruleset,
+        )
+        return pitch
+
+    @router.post("/dm/undo")
+    async def undo_last(request: Request):
+        _check_invite_token(request)
+        entry = pop_undo_snapshot(db)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Nothing to undo.")
+        state = entry.get("state") or {}
+        if _RULESET_KEY in state:
+            _upsert(db, _RULESET_KEY, state[_RULESET_KEY])
+        if "clocks" in state:
+            _upsert(db, "dynamic_clocks", state["clocks"])
+        return {"undone": entry["label"], "ts": entry["ts"]}
+
+    # ── Speech (ElevenLabs server-side) ──────────────────────────────────────
+
+    @router.get("/speech/status")
+    async def speech_status():
+        return {
+            "configured": speech.configured,
+            "tts_model": speech.tts_model,
+            "stt_model": speech.stt_model,
+            "default_voice_id": speech.default_voice_id,
+        }
+
+    @router.post("/speech/tts")
+    async def speech_tts(body: TtsRequest, request: Request):
+        _check_invite_token(request)
+        rs = _get_ruleset()
+        voice_id = body.voice_id or rs.voice.dm_voice_id or None
+        try:
+            audio = await speech.synthesize(
+                body.text,
+                voice_id=voice_id,
+                emotion=body.emotion,
+                cues=body.cues,
+                base_settings=rs.voice.dm_voice_settings,
+            )
+            return Response(content=audio, media_type="audio/mpeg")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/speech/stt")
+    async def speech_stt(request: Request, file: UploadFile = File(...)):
+        _check_invite_token(request)
+        data = await file.read()
+        try:
+            text = await speech.transcribe(
+                data,
+                filename=file.filename or "audio.webm",
+                content_type=file.content_type or "audio/webm",
+            )
+            return {"text": text}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/speech/voices")
+    async def speech_voices():
+        try:
+            return {"voices": await speech.list_voices()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # ── Campaign Export / Import ─────────────────────────────────────────────
+
+    @router.get("/campaign/export")
+    async def export_campaign(request: Request):
+        _check_invite_token(request)
+        gold, loc = _load_player()
+        return {
+            "version": 2,
+            "ruleset": _get_ruleset().model_dump(),
+            "character": load_character(db),
+            "player": {"gold": gold, "location": loc},
+            "clocks": [c.model_dump() for c in load_clocks(db)],
+            "inventory": [i.model_dump() for i in inventory_engine.items],
+        }
+
+    @router.post("/campaign/import")
+    async def import_campaign(bundle: dict[str, Any], request: Request):
+        _check_invite_token(request)
+        if "ruleset" in bundle:
+            _save_ruleset(RuleSet.model_validate(bundle["ruleset"]))
+        if "clocks" in bundle:
+            save_clocks(db, [DynamicClock.model_validate(c) for c in bundle["clocks"]])
+        if "character" in bundle and bundle["character"]:
+            _upsert(db, "character_data", bundle["character"])
+        return {"ok": True}
+
+    return router

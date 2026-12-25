@@ -1,0 +1,246 @@
+"""Streaming DM Pipeline v2 — Decision gates, hybrid rerank, state-synced narration, and Helper tools."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+
+from .ai_clients import DecisionClient, EmbeddingClient, RerankClient
+from .llm_client import ModelRouter
+from .ruleset import RollOutcome, RuleSet, format_rules_for_prompt
+
+INTENT_OPTIONS = [
+    "roleplay",
+    "investigate",
+    "persuade",
+    "combat",
+    "cast",
+    "use_item",
+    "travel",
+    "rule_change",
+    "ooc",
+]
+
+
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    """Extract the first JSON object from an LLM response."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+                return parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+    return {}
+
+
+def _parse_json_list(raw: str) -> list[str]:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except json.JSONDecodeError:
+        start = text.find("[")
+        end = text.rfind("]")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except json.JSONDecodeError:
+                return []
+    return []
+
+
+class DMPipelineV2:
+    """Orchestrates fast, grounded, state-synced DM turns using the shared inference stack."""
+
+    def __init__(
+        self,
+        llm_router: ModelRouter,
+        decision_client: DecisionClient | None = None,
+        embed_client: EmbeddingClient | None = None,
+        rerank_client: RerankClient | None = None,
+    ) -> None:
+        self.llm = llm_router
+        self.decision = decision_client or DecisionClient()
+        self.embed = embed_client or EmbeddingClient()
+        self.rerank = rerank_client or RerankClient()
+
+    async def classify_intent(self, player_input: str) -> str:
+        """Fast typed intent classification via the local decision server (fallback: ``roleplay``)."""
+        prompt = (
+            "Classify the tabletop RPG player's message into one action intent.\n"
+            f"Player: {player_input}"
+        )
+        result = await self.decision.decide(prompt, kind="choice", options=INTENT_OPTIONS)
+        if isinstance(result, dict):
+            choice = result.get("choice") or result.get("answer") or result.get("value")
+            if isinstance(choice, str) and choice in INTENT_OPTIONS:
+                return choice
+        return "roleplay"
+
+    async def rerank_context(self, query: str, snippets: list[str], *, top_n: int = 6) -> list[str]:
+        """Keep the most relevant memory/lore snippets via ``bge-reranker-v2-m3``."""
+        clean = [s.strip() for s in snippets if s and s.strip()]
+        if len(clean) <= top_n:
+            return clean
+        ranked = await self.rerank.rerank(query, clean, top_n=top_n)
+        if not ranked:
+            return clean[:top_n]
+        return [clean[idx] for idx, _score in ranked if 0 <= idx < len(clean)]
+
+    def build_system_prompt(self, ruleset: RuleSet) -> str:
+        return (
+            "You are a master tabletop Game Master running an unforgettable, reactive campaign. "
+            "Never break character, never mention being an AI, and never control the player's choices. "
+            "Write vivid, tight prose in second person (1–3 short paragraphs) that ends on live tension, "
+            "a consequence, or a concrete hook.\n\n"
+            "You MAY optionally prefix a single beat with `[cue: tense]` / `[cue: warm]` / `[cue: eerie]` / "
+            "`[cue: urgent]` / `[cue: hushed]` / `[cue: combat]` to guide spoken narration.\n\n"
+            + format_rules_for_prompt(ruleset)
+        )
+
+    def build_user_prompt(
+        self,
+        *,
+        state_snapshot: str,
+        recalled_snippets: list[str],
+        history_text: str,
+        player_input: str,
+        intent: str,
+        roll_outcome: RollOutcome | None = None,
+    ) -> str:
+        parts: list[str] = [f"### LIVE CAMPAIGN STATE\n{state_snapshot}"]
+        if recalled_snippets:
+            parts.append("### RELEVANT MEMORY & LORE\n" + "\n".join(f"- {s}" for s in recalled_snippets))
+        if history_text.strip():
+            parts.append(f"### RECENT EXCHANGES\n{history_text.strip()}")
+        parts.append(f"### PLAYER INTENT (hint): {intent}")
+        if roll_outcome is not None:
+            parts.append(
+                f"### SERVER-ROLLED OUTCOME (BINDING — honor this result exactly)\n{roll_outcome.summary}"
+            )
+        parts.append(f"### PLAYER ACTION\n{player_input}")
+        parts.append("Narrate what happens next. Acknowledge any recent roll, loot, rest, or state change.")
+        return "\n\n".join(parts)
+
+    async def stream_turn(
+        self,
+        *,
+        ruleset: RuleSet,
+        state_snapshot: str,
+        recalled_snippets: list[str],
+        history_text: str,
+        player_input: str,
+        intent: str,
+        roll_outcome: RollOutcome | None = None,
+    ) -> AsyncIterator[str]:
+        system_prompt = self.build_system_prompt(ruleset)
+        user_prompt = self.build_user_prompt(
+            state_snapshot=state_snapshot,
+            recalled_snippets=recalled_snippets,
+            history_text=history_text,
+            player_input=player_input,
+            intent=intent,
+            roll_outcome=roll_outcome,
+        )
+        async for token in self.llm.generate_text_stream(
+            user_prompt,
+            task_type="story",
+            system_prompt=system_prompt,
+        ):
+            yield token
+
+    async def suggest_actions(self, dm_reply: str, ruleset: RuleSet) -> list[str]:
+        """Generate 3–4 short, tappable mobile action chips from the latest DM beat."""
+        prompt = (
+            "Given this Game Master narration, return ONLY a JSON array of 4 short, punchy, "
+            "first-person player action options (3 to 7 words each). No markdown, no explanation.\n\n"
+            f"Genre: {ruleset.genre}\n"
+            f"Narration:\n{dm_reply[-1200:]}"
+        )
+        try:
+            raw = await self.llm.generate_text(
+                prompt,
+                task_type="logic",
+                system_prompt="Return ONLY a valid JSON array of 4 short strings.",
+            )
+            items = _parse_json_list(raw)
+            return items[:4]
+        except Exception:
+            return []
+
+    async def propose_rule_patch(self, request_text: str, ruleset: RuleSet) -> dict[str, Any]:
+        """Translate a natural-language house-rule tweak into a validated partial RuleSet patch."""
+        prompt = (
+            "Translate the player's request into a minimal JSON patch for the active RuleSet.\n"
+            "Allowed keys: core_roll (d20|2d6|d100|diceless), combat_style (tactical|theater|clock), "
+            "failure_mode (fail_forward|strict|story_first), stakes (death_saves|scars|capture|plot_armor), "
+            "difficulty_bands, add_house_rules (list of strings), remove_house_rules (list of strings), "
+            "voice ({prose_style, pacing, content_boundaries}).\n"
+            "Return ONLY a JSON object.\n\n"
+            f"Current RuleSet:\n{ruleset.model_dump_json()}\n\n"
+            f"Request: {request_text}"
+        )
+        raw = await self.llm.generate_text(
+            prompt,
+            task_type="logic",
+            system_prompt="Return ONLY a valid JSON object representing the patch.",
+        )
+        return _parse_json_object(raw)
+
+    async def generate_recap(self, history_text: str, ruleset: RuleSet, character_name: str = "") -> str:
+        """Create a crisp 3-sentence 'Previously On...' recap ready for text or audio playback."""
+        prompt = (
+            f"Write a punchy, atmospheric 3-sentence 'Previously on...' recap for {character_name or 'the hero'} "
+            f"in the style of {ruleset.voice.prose_style}. End with the current danger or open hook.\n\n"
+            f"Recent events:\n{history_text[-2500:]}"
+        )
+        return await self.llm.generate_text(
+            prompt,
+            task_type="story",
+            system_prompt="You are a concise tabletop Game Master giving a dramatic session recap.",
+        )
+
+    async def pitch_session_zero(
+        self,
+        *,
+        world_idea: str,
+        style: str,
+        ruleset: RuleSet,
+    ) -> dict[str, Any]:
+        """Pitch 3 campaign hooks + 1 suggested opening beat tailored to any world & play style."""
+        prompt = (
+            "You are kicking off Session Zero for a 1–3 player tabletop campaign.\n"
+            f"World / vibe: {world_idea}\n"
+            f"Play style: {style}\n"
+            f"RuleSet: {ruleset.name} ({ruleset.core_roll}, {ruleset.stakes})\n\n"
+            "Return ONLY valid JSON with:\n"
+            '{"title": "...", "tone_summary": "...", '
+            '"hooks": [{"name": "...", "pitch": "...", "starting_scene": "..."}], '
+            '"perk_ideas": [{"name": "...", "pro": "...", "con": "..."}]}\n'
+            "Provide exactly 3 hooks and 3 perk_ideas."
+        )
+        raw = await self.llm.generate_text(
+            prompt,
+            task_type="story",
+            system_prompt="Return ONLY valid JSON.",
+        )
+        return _parse_json_object(raw)

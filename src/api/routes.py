@@ -2684,7 +2684,10 @@ def list_slots():
     return list_campaign_slots(db)
 
 
+from api.v2_routes import build_v2_router
+
 app.include_router(router, prefix="/api")
+app.include_router(build_v2_router(db=db, llm_router=llm_router, inventory_engine=inventory_engine))
 
 # Serve built React frontend — only mounts if the dist folder exists
 _DIST = Path(__file__).parent.parent.parent / "client" / "dist"
