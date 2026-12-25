@@ -420,8 +420,27 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 + director_text
             ).strip()
 
+        earned_interrupt = False
         is_quiet_turn = (not should_roll) and intent in ("roleplay", "ooc") and not story_shifted
-        if is_quiet_turn:
+        if triggered_clocks:
+            is_quiet_turn = False
+            earned_interrupt = True
+        elif is_quiet_turn and director_notes is not None:
+            earned_interrupt = await pipeline.check_earned_interrupt(
+                player_input=body.message,
+                planned_beats=director_notes.next_beats,
+                secret_twists=director_notes.secret_twists,
+            )
+            if earned_interrupt:
+                is_quiet_turn = False
+
+        if earned_interrupt and not triggered_clocks:
+            director_text = (
+                "INTERRUPT NOW: The player just walked into a planned trap, ambush, or twist from your notebook! "
+                "Spring it immediately and naturally — break the quiet.\n\n"
+                + director_text
+            ).strip()
+        elif is_quiet_turn:
             director_text = (
                 "QUIET TURN: Nothing urgent is happening right now. Reply briefly (2–4 plain, natural sentences) "
                 "and do NOT invent an ambush, alarm, or emergency just to create action.\n\n"

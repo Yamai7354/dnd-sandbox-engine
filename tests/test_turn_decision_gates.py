@@ -31,6 +31,8 @@ class _StubDecision:
             return {"answer": True}
         if "Which known location" in prompt:
             return {"choice": "Old Lighthouse"}
+        if "genuinely trigger one of those surprises" in prompt:
+            return {"answer": True}
         if options:
             return {"choice": options[0]}
         return {"answer": False}
@@ -61,3 +63,10 @@ async def test_decision_gates_story_shift_clocks_and_location() -> None:
         known_locations=["Saltmere", "Old Lighthouse", "Sunken Vault"],
     )
     assert new_loc == "Old Lighthouse"
+
+    interrupt = await pipeline.check_earned_interrupt(
+        player_input="I step onto the loose flagstone by the altar.",
+        planned_beats=["Altar trap triggers when stepped on"],
+        secret_twists=["The priest is already watching"],
+    )
+    assert interrupt is True

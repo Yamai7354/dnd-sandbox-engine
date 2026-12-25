@@ -222,6 +222,33 @@ class DMPipelineV2:
         results = await asyncio.gather(*(_check(c) for c in active))
         return [cid for cid in results if cid][:2]
 
+    async def check_earned_interrupt(
+        self,
+        *,
+        player_input: str,
+        planned_beats: list[str],
+        secret_twists: list[str],
+    ) -> bool:
+        """Ask local Decision (:8090) if a quiet action springs a planned trap/twist."""
+        hooks = [h.strip() for h in [*planned_beats[:4], *secret_twists[:3]] if h and h.strip()]
+        if not hooks:
+            return False
+        prompt = (
+            "Planned surprises / traps / twists waiting in the DM's notebook:\n- "
+            + "\n- ".join(hooks)
+            + f"\n\nPlayer action: {player_input[:240]}\n"
+            "Does this action genuinely trigger one of those surprises, traps, or twists RIGHT NOW?"
+        )
+        res = await self.decision.decide(prompt, kind="noul")
+        if isinstance(res, dict):
+            ans = res.get("answer")
+            return (
+                ans is True
+                or (isinstance(ans, str) and ans.strip().lower() in ("yes", "true", "1"))
+                or (isinstance(res.get("score"), (int, float)) and float(res["score"]) >= 0.72)
+            )
+        return False
+
     async def detect_location_change(
         self,
         *,
