@@ -51,6 +51,7 @@ def health():
 @app.websocket("/api/ws/state")
 async def legacy_ws_close(ws: WebSocket):
     """Gracefully close stale v1 browser tabs instead of crashing into StaticFiles."""
+    await ws.accept()
     await ws.close(code=1000)
 
 
