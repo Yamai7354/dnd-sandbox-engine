@@ -30,6 +30,7 @@ export default function ChatPanel() {
   const [maxHp, setMaxHp] = useState(20);
   const [playerDead, setPlayerDead] = useState(false);
   const [pendingRoll, setPendingRoll] = useState(null);
+  const [autoRoll, setAutoRoll] = useState(() => localStorage.getItem('dnd_auto_roll') === 'true');
   const [suggestions, setSuggestions] = useState([]);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
@@ -58,6 +59,7 @@ export default function ChatPanel() {
       const payload = {
         message: userMsg,
         player_id: playerId,
+        auto_roll: autoRoll,
         ...(opts.rollCheck ? { roll_check: true } : {}),
         ...(opts.rollResult ? { roll_result: opts.rollResult } : {}),
         ...(opts.dc != null ? { dc: opts.dc } : {}),
@@ -248,6 +250,28 @@ export default function ChatPanel() {
           )}
         </h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+          <button
+            type="button"
+            onClick={() => setAutoRoll(prev => {
+              const next = !prev;
+              localStorage.setItem('dnd_auto_roll', String(next));
+              return next;
+            })}
+            title="Toggle automatic vs. player-rolled dice"
+            style={{
+              padding: '5px 8px',
+              borderRadius: '6px',
+              border: '1px solid rgba(255,255,255,0.16)',
+              background: autoRoll ? 'rgba(16,185,129,0.2)' : 'rgba(255,255,255,0.06)',
+              color: autoRoll ? '#34d399' : 'var(--text-secondary)',
+              fontSize: '0.72rem',
+              fontWeight: 600,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {autoRoll ? 'Auto Dice' : 'Manual Dice'}
+          </button>
           <button
             type="button"
             onClick={handleStartStory}
