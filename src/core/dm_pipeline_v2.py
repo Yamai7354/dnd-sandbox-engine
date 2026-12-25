@@ -132,8 +132,15 @@ class DMPipelineV2:
             f"Player: {player_input}",
             kind="noul",
         )
-        intent, roll_res, diff_res, mood_res, rules_fit_res, shift_res = await asyncio.gather(
-            intent_task, roll_task, diff_task, mood_task, rules_fit_task, shift_task
+        adv_task = self.decision.decide(
+            "Does this player action clearly earn tactical advantage (ambush, flanking, clever prep) "
+            "or disadvantage (blind, wounded, reckless, terrible footing)?\n"
+            f"Player: {player_input}",
+            kind="choice",
+            options=["none", "advantage", "disadvantage"],
+        )
+        intent, roll_res, diff_res, mood_res, rules_fit_res, shift_res, adv_res = await asyncio.gather(
+            intent_task, roll_task, diff_task, mood_task, rules_fit_task, shift_task, adv_task
         )
 
         needs_roll = False
@@ -179,14 +186,74 @@ class DMPipelineV2:
             if isinstance(m_choice, str) and m_choice in MOOD_OPTIONS:
                 scene_mood = m_choice
 
+        auto_advantage: str | None = None
+        if isinstance(adv_res, dict):
+            a_choice = adv_res.get("choice") or adv_res.get("answer") or adv_res.get("value")
+            if a_choice in ("advantage", "disadvantage"):
+                auto_advantage = a_choice
+
         return {
             "intent": intent,
             "needs_roll": needs_roll,
             "rules_fit": rules_fit,
             "story_shifted": story_shifted,
+            "advantage": auto_advantage,
             "difficulty": difficulty,
             "scene_mood": scene_mood,
         }
+
+    async def assess_damage_severity(
+        self,
+        *,
+        player_input: str,
+        intent: str,
+        critical_failure: bool = False,
+    ) -> str:
+        """Scale failed-check damage to the fiction via local Decision (:8090)."""
+        res = await self.decision.decide(
+            f"Intent: {intent}. A risky RPG action failed.\n"
+            f"Player: {player_input[:220]}\n"
+            "How severe should physical harm or injury be?",
+            kind="choice",
+            options=["none", "minor", "serious", "lethal"],
+        )
+        if isinstance(res, dict):
+            choice = res.get("choice") or res.get("answer") or res.get("value")
+            if choice in ("none", "minor", "serious", "lethal"):
+                return choice
+        return "serious" if critical_failure else "minor"
+
+    async def assess_npc_reaction(
+        self,
+        *,
+        target_name: str,
+        player_input: str,
+        dm_reply: str,
+    ) -> str:
+        """Classify how a faction or NPC reacted via local Decision (:8090)."""
+        res = await self.decision.decide(
+            f"Target: {target_name}\n"
+            f"Player: {player_input[:200]}\n"
+            f"DM: {dm_reply[:300]}\n"
+            f"How did {target_name}'s attitude/trust toward the player shift?",
+            kind="choice",
+            options=["warmer", "unchanged", "colder", "hostile"],
+        )
+        if isinstance(res, dict):
+            choice = res.get("choice") or res.get("answer") or res.get("value")
+            if choice in ("warmer", "unchanged", "colder", "hostile"):
+                return choice
+        return "unchanged"
+
+    async def rerank_list(self, query: str, items: list[str], *, top_n: int = 4) -> list[str]:
+        """Lightweight helper to prune any string list via ``:8804`` reranker."""
+        clean = [s.strip() for s in items if s and s.strip()]
+        if len(clean) <= top_n:
+            return clean
+        ranked = await self.rerank.rerank(query, clean, top_n=top_n)
+        if not ranked:
+            return clean[:top_n]
+        return [clean[idx] for idx, _score in ranked if 0 <= idx < len(clean)]
 
     async def evaluate_clock_ticks(
         self,

@@ -33,6 +33,12 @@ class _StubDecision:
             return {"choice": "Old Lighthouse"}
         if "genuinely trigger one of those surprises" in prompt:
             return {"answer": True}
+        if "How severe should physical harm" in prompt:
+            return {"choice": "lethal"}
+        if "attitude/trust toward the player shift" in prompt:
+            return {"choice": "colder"}
+        if "tactical advantage" in prompt:
+            return {"choice": "advantage"}
         if options:
             return {"choice": options[0]}
         return {"answer": False}
@@ -70,3 +76,17 @@ async def test_decision_gates_story_shift_clocks_and_location() -> None:
         secret_twists=["The priest is already watching"],
     )
     assert interrupt is True
+    assert assessment["advantage"] == "advantage"
+
+    sev = await pipeline.assess_damage_severity(
+        player_input="I dive straight into the dragon's fire.",
+        intent="combat",
+    )
+    assert sev == "lethal"
+
+    shift = await pipeline.assess_npc_reaction(
+        target_name="Elara",
+        player_input="I lie to her about the lantern.",
+        dm_reply="Her eyes narrow coldly.",
+    )
+    assert shift == "colder"

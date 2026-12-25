@@ -149,6 +149,26 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
     speech = SpeechService()
     memory_hub = CampaignMemoryHub(os.getenv("DND_CAMPAIGN_ID", "default"))
     campaign_scope = memory_hub.issue_campaign(os.getenv("DND_WORLD_ID", "default"))
+    _catalog_cache: list[str] = []
+
+    def _load_catalog_labels() -> list[str]:
+        if _catalog_cache:
+            return _catalog_cache
+        try:
+            from core.memory.hub import load_networkx_graph
+
+            if not memory_hub.graph_path.exists():
+                return []
+            g = load_networkx_graph(memory_hub.graph_path)
+            wanted = {"Monster", "Weapon", "Armor", "Item", "Magic"}
+            for _nid, attrs in g.nodes(data=True):
+                ntype = attrs.get("type")
+                label = str(attrs.get("label") or "").strip()
+                if ntype in wanted and label:
+                    _catalog_cache.append(f"[Catalog/{ntype}] {label}")
+        except Exception:
+            return []
+        return _catalog_cache
 
     def _get_ruleset() -> RuleSet:
         raw = _load(db, _RULESET_KEY)
@@ -348,7 +368,11 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         damage_taken = 0
         player_dead = False
         if should_roll:
-            adv = body.advantage if body.advantage in ("advantage", "disadvantage") else None
+            adv = (
+                body.advantage
+                if body.advantage in ("advantage", "disadvantage")
+                else assessment.get("advantage")
+            )
             dc = body.dc if body.dc is not None else ruleset.difficulty_bands.get(assessment["difficulty"])
             roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=dc, advantage=adv)
             if (
@@ -356,19 +380,35 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 and roll_outcome.outcome in ("failure", "critical_failure")
                 and (intent in ("combat", "cast", "travel") or assessment["difficulty"] in ("hard", "deadly"))
             ):
-                dice_count = 2 if roll_outcome.outcome == "critical_failure" else 1
-                damage_taken = sum(random.randint(1, 6) for _ in range(dice_count))
-                new_hp = max(0, int(vitals.get("hp", 20)) - damage_taken)
-                vitals["hp"] = new_hp
-                vitals["dead"] = new_hp <= 0
-                player_dead = vitals["dead"]
-                save_character(db, vitals)
-                dmg_note = (
-                    f" — TOOK {damage_taken} DAMAGE (HP {new_hp}/{vitals['max_hp']})"
-                    + (" — PLAYER DIED! Narrate defeat honestly." if player_dead else "")
+                is_crit_fail = roll_outcome.outcome == "critical_failure"
+                severity = await pipeline.assess_damage_severity(
+                    player_input=body.message,
+                    intent=intent,
+                    critical_failure=is_crit_fail,
                 )
-                roll_outcome = roll_outcome.model_copy(update={"summary": roll_outcome.summary + dmg_note})
-                record_mechanic_event(db, "damage", f"Took {damage_taken} damage", dmg_note, {"hp": new_hp, "max_hp": vitals["max_hp"]})
+                dmg_map = {"none": (0, 0), "minor": (1, 4), "serious": (1, 6), "lethal": (2, 6)}
+                n_dice, sides = dmg_map.get(severity, (1, 6))
+                if n_dice > 0 and is_crit_fail:
+                    n_dice += 1
+                damage_taken = sum(random.randint(1, sides) for _ in range(n_dice)) if n_dice > 0 else 0
+                if damage_taken > 0:
+                    new_hp = max(0, int(vitals.get("hp", 20)) - damage_taken)
+                    vitals["hp"] = new_hp
+                    vitals["dead"] = new_hp <= 0
+                    player_dead = vitals["dead"]
+                    save_character(db, vitals)
+                    dmg_note = (
+                        f" — TOOK {damage_taken} DAMAGE ({severity}, HP {new_hp}/{vitals['max_hp']})"
+                        + (" — PLAYER DIED! Narrate defeat honestly." if player_dead else "")
+                    )
+                    roll_outcome = roll_outcome.model_copy(update={"summary": roll_outcome.summary + dmg_note})
+                    record_mechanic_event(
+                        db,
+                        "damage",
+                        f"Took {damage_taken} damage ({severity})",
+                        dmg_note,
+                        {"hp": new_hp, "max_hp": vitals["max_hp"], "severity": severity},
+                    )
             record_mechanic_event(db, "dice_roll", f"{intent.title()} Check", roll_outcome.summary, roll_outcome.model_dump())
 
         push_undo_snapshot(
@@ -386,9 +426,20 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         all_lore = load_lore_entries(db)
         pinned_lore = [e.to_snippet() for e in all_lore if e.pinned]
         candidate_lore = [e.to_snippet() for e in all_lore if not e.pinned]
+        # #5 Catalog monster/item/spell rerank hint for tactical/gear turns
+        catalog_hints: list[str] = []
+        if intent in ("combat", "use_item", "cast", "investigate"):
+            cat_labels = _load_catalog_labels()
+            if cat_labels:
+                # Sample up to 60 labels matching quick tokens, or first 60 when small
+                low_msg = body.message.lower()
+                matched = [c for c in cat_labels if any(w in c.lower() for w in low_msg.split() if len(w) > 3)]
+                pool = matched[:40] if matched else cat_labels[:40]
+                catalog_hints = await pipeline.rerank_list(body.message, pool, top_n=3)
+
         kgk_snippets = campaign_scope.recall_recent(limit=8)
         combined_snippets: list[str] = []
-        for s in candidate_lore + list(body.memory_snippets) + semantic_snippets + kgk_snippets:
+        for s in candidate_lore + list(body.memory_snippets) + semantic_snippets + kgk_snippets + catalog_hints:
             if s and s not in combined_snippets and s not in pinned_lore:
                 combined_snippets.append(s)
         reranked = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
@@ -398,7 +449,14 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         snapshot = _snapshot(player_id=body.player_id)
         _, current_loc = _load_player()
         director_notes = load_director_notes(db)
-        director_text = format_director_notes_for_prompt(director_notes)
+        # #4 Prune chapter digests via :8804 when a campaign grows long
+        pruned_notes = director_notes
+        if director_notes is not None and len(director_notes.chapter_summaries) > 4:
+            kept_chapters = await pipeline.rerank_list(
+                body.message, director_notes.chapter_summaries, top_n=4
+            )
+            pruned_notes = director_notes.model_copy(update={"chapter_summaries": kept_chapters})
+        director_text = format_director_notes_for_prompt(pruned_notes)
         # Mandatory catastrophe directive for any completed clock!
         triggered_clocks = [c for c in load_clocks(db) if c.completed]
         if triggered_clocks:
@@ -515,6 +573,28 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             if new_loc:
                 active_loc = new_loc
                 _upsert(db, "player_location", new_loc)
+
+            # #3 Automatic faction trust shift via local Decision (:8090)
+            if active_director is not None and active_director.factions:
+                combo_low = f"{body.message} {full_reply}".lower()
+                delta_map = {"warmer": 1, "unchanged": 0, "colder": -1, "hostile": -2}
+                for fac in active_director.factions:
+                    if fac.name and fac.name.lower() in combo_low:
+                        shift = await pipeline.assess_npc_reaction(
+                            target_name=fac.name,
+                            player_input=body.message,
+                            dm_reply=full_reply,
+                        )
+                        delta = delta_map.get(shift, 0)
+                        if delta:
+                            fac.standing = max(-10, min(10, fac.standing + delta))
+                            record_mechanic_event(
+                                db,
+                                "faction_standing",
+                                f"{fac.name}: {shift}",
+                                f"Standing shifted by {delta:+d} (now {fac.standing})",
+                                {"faction": fac.name, "standing": fac.standing},
+                            )
 
             director_updated = False
             if active_director is not None:
