@@ -178,8 +178,11 @@ class ModelRouter:
         prompt: str,
         task_type: str = "story",
         system_prompt: str = "You are a D&D Assistant.",
+        model_override: str | None = None,
     ) -> str:
         client, model, temp, timeout = self._route(task_type)
+        if model_override:
+            model = model_override
         t0 = time.monotonic()
         entry = {
             "id":            uuid.uuid4().hex[:8],
@@ -226,6 +229,7 @@ class ModelRouter:
         prompt: str,
         task_type: str = "story",
         system_prompt: str = "You are a D&D Assistant.",
+        model_override: str | None = None,
     ):
         """Yields tokens for real-time streaming.
 
@@ -234,6 +238,8 @@ class ModelRouter:
         proper SSE error event instead.
         """
         client, model, temp, timeout = self._route(task_type)
+        if model_override:
+            model = model_override
         t0 = time.monotonic()
         entry = {
             "id":            uuid.uuid4().hex[:8],

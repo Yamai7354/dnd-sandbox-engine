@@ -29,6 +29,7 @@ class VoiceProfile(BaseModel):
     prose_style: str = "vivid, concise, and grounded"
     pacing: str = "brisk — move the scene forward every turn and end on a hook or choice"
     content_boundaries: list[str] = Field(default_factory=list)
+    dm_voice_model: str = ""  # Optional OpenRouter/LLM model override for this world/story
     dm_voice_id: str = ""
     dm_voice_settings: dict[str, float] = Field(
         default_factory=lambda: {"stability": 0.48, "similarity_boost": 0.78, "style": 0.30}

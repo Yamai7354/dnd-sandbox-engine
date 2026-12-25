@@ -237,6 +237,17 @@ export default function RulesPanel() {
             </select>
           </label>
 
+          <label style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+            DM Story Model (blank = .env default)
+            <input
+              value={ruleset.voice?.dm_voice_model || ''}
+              onChange={(e) => setRuleset({ ...ruleset, voice: { ...ruleset.voice, dm_voice_model: e.target.value } })}
+              onBlur={(e) => saveVoiceField({ dm_voice_model: e.target.value.trim() })}
+              placeholder="e.g. deepseek/deepseek-v4.1-flash-1214"
+              style={{ ...fieldStyle, marginTop: '4px' }}
+            />
+          </label>
+
           {voices.length > 0 && (
             <label style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
               DM Audio Voice

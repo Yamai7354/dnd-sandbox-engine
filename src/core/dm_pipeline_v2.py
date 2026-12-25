@@ -165,6 +165,7 @@ class DMPipelineV2:
             user_prompt,
             task_type="story",
             system_prompt=system_prompt,
+            model_override=ruleset.voice.dm_voice_model.strip() or None,
         ):
             yield token
 
@@ -217,6 +218,7 @@ class DMPipelineV2:
             prompt,
             task_type="story",
             system_prompt="You are a concise tabletop Game Master giving a dramatic session recap.",
+            model_override=ruleset.voice.dm_voice_model.strip() or None,
         )
 
     async def pitch_session_zero(
@@ -233,7 +235,7 @@ class DMPipelineV2:
             f"Play style: {style}\n"
             f"RuleSet: {ruleset.name} ({ruleset.core_roll}, {ruleset.stakes})\n\n"
             "Return ONLY valid JSON with:\n"
-            '{"title": "...", "tone_summary": "...", '
+            '{"title": "...", "tone_summary": "...", "suggested_voice_model": "", '
             '"hooks": [{"name": "...", "pitch": "...", "starting_scene": "..."}], '
             '"perk_ideas": [{"name": "...", "pro": "...", "con": "..."}]}\n'
             "Provide exactly 3 hooks and 3 perk_ideas."
@@ -242,5 +244,6 @@ class DMPipelineV2:
             prompt,
             task_type="story",
             system_prompt="Return ONLY valid JSON.",
+            model_override=ruleset.voice.dm_voice_model.strip() or None,
         )
         return _parse_json_object(raw)
