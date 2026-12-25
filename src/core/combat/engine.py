@@ -373,6 +373,10 @@ class CombatEngine:
         stat_key = _SPELL_STAT.get(char_class, "intelligence")
         spell_mod = character.get("stat_modifiers", {}).get(stat_key, 0)
         slots_left = character.get("spell_slots_remaining", slots_max)
+        if isinstance(slots_left, dict):
+            slots_left = sum(int(v) for v in slots_left.values() if isinstance(v, (int, float)))
+        elif not isinstance(slots_left, int):
+            slots_left = slots_max
         return {
             "spell_slots_max": slots_max,
             "spell_slots_remaining": slots_left,

@@ -92,12 +92,12 @@ function App() {
           <CharacterHUD />
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             {[
-              { label: 'Character',     active: showForge,        toggle: () => setShowForge(v => !v) },
-              { label: 'Rules & Voice', active: showRules,        toggle: () => setShowRules(v => !v) },
-              { label: 'World Setup',   active: showWorldBuilder, toggle: () => setShowWorldBuilder(v => !v) },
-              { label: 'Save / Load',   active: showCampaign,     toggle: () => setShowCampaign(v => !v) },
+              { label: 'Character',   active: showForge,        toggle: () => setShowForge(v => !v) },
+              { label: 'Rules',       active: showRules,        toggle: () => setShowRules(v => !v) },
+              { label: 'World',       active: showWorldBuilder, toggle: () => setShowWorldBuilder(v => !v) },
+              { label: 'Saves',       active: showCampaign,     toggle: () => setShowCampaign(v => !v) },
             ].map(({ label, active, toggle }) => (
-              <button key={label} onClick={toggle} style={toggleBtnStyle(active)}>
+              <button key={label} onClick={toggle} style={{ ...toggleBtnStyle(active), whiteSpace: 'nowrap' }}>
                 {active ? `Close ${label}` : label}
               </button>
             ))}

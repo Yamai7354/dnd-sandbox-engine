@@ -155,8 +155,8 @@ export default function ChatPanel() {
   return (
     <div className="glass-panel chat-container">
       <div className="app-header">
-        <h1>Dungeon Master</h1>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <h1 style={{ fontSize: 'clamp(1.1rem, 4.5vw, 1.5rem)', whiteSpace: 'nowrap' }}>Dungeon Master</h1>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
           <button
             type="button"
             onClick={handleStartStory}
@@ -170,6 +170,7 @@ export default function ChatPanel() {
               fontSize: '0.75rem',
               fontWeight: 600,
               cursor: 'pointer',
+              whiteSpace: 'nowrap',
             }}
           >
             Start Story
