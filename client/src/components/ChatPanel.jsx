@@ -36,6 +36,28 @@ export default function ChatPanel() {
   const inputRef = useRef(null);
 
   useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${API}/api/v2/dm/session`, { headers: apiHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (cancelled) return;
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+          setMessages(data.messages);
+        }
+        if (data.location) setCurrentLocation(data.location);
+        if (typeof data.hp === 'number') setHp(data.hp);
+        if (typeof data.max_hp === 'number') setMaxHp(data.max_hp);
+        setPlayerDead(Boolean(data.player_dead));
+      } catch {
+        // Keep welcome message if backend is unreachable
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTo(0, scrollRef.current.scrollHeight);
     }

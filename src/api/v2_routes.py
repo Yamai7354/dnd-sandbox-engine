@@ -750,6 +750,30 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             "custom_threats": [x.model_dump() for x in world.custom_threats],
         }
 
+    @router.get("/dm/session")
+    async def get_saved_session():
+        """Return the saved chat history, location, and vitals so reloads resume seamlessly."""
+        char = load_character(db) or {}
+        _, loc = _load_player()
+        history = get_recent_history(db, limit=60)
+        messages = [
+            {
+                "role": "dm" if m.role == "assistant" else "user",
+                "content": m.content,
+            }
+            for m in history
+        ]
+        max_hp = int(char.get("max_hp") or 20)
+        hp = int(char.get("hp")) if char.get("hp") is not None else max_hp
+        return {
+            "messages": messages,
+            "location": loc if loc != "Starting Area" else "",
+            "hp": hp,
+            "max_hp": max_hp,
+            "player_dead": bool(char.get("dead", False)),
+            "character": char or None,
+        }
+
     @router.get("/dm/director")
     async def get_director_notes(request: Request):
         _check_invite_token(request)
