@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -46,6 +46,12 @@ def health():
         "llm_profile": llm_router.status(),
         "qdrant_collection": os.getenv("DND_QDRANT_COLLECTION", "dnd_kgk_768"),
     }
+
+
+@app.websocket("/api/ws/state")
+async def legacy_ws_close(ws: WebSocket):
+    """Gracefully close stale v1 browser tabs instead of crashing into StaticFiles."""
+    await ws.close(code=1000)
 
 
 app.include_router(

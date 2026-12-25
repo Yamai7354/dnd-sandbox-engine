@@ -80,10 +80,10 @@ class SpeechService:
         stt_model: str | None = None,
         default_voice_id: str | None = None,
     ) -> None:
-        self.api_key = api_key if api_key is not None else os.getenv("ELEVENLABS_API_KEY", "")
-        self.tts_model = tts_model or os.getenv("ELEVENLABS_TTS_MODEL", DEFAULT_TTS_MODEL)
-        self.stt_model = stt_model or os.getenv("ELEVENLABS_STT_MODEL", DEFAULT_STT_MODEL)
-        self.default_voice_id = default_voice_id or os.getenv("ELEVENLABS_DM_VOICE_ID", DEFAULT_DM_VOICE)
+        self.api_key = (api_key if api_key is not None else os.getenv("ELEVENLABS_API_KEY", "")).strip()
+        self.tts_model = (tts_model or os.getenv("ELEVENLABS_TTS_MODEL", DEFAULT_TTS_MODEL)).strip()
+        self.stt_model = (stt_model or os.getenv("ELEVENLABS_STT_MODEL", DEFAULT_STT_MODEL)).strip()
+        self.default_voice_id = (default_voice_id or os.getenv("ELEVENLABS_DM_VOICE_ID", DEFAULT_DM_VOICE)).strip()
 
     @property
     def configured(self) -> bool:
