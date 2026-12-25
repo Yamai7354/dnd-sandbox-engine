@@ -156,15 +156,18 @@ def is_source_enabled(
     include_third_party: bool = False,
     allowed_sources: set[str] | None = None,
 ) -> bool:
-    """Return whether a catalog record's source document should be included."""
+    """Return whether a catalog record's source document should be included.
+
+    Uses a strict allowlist (``CORE_SOURCES``) when ``include_third_party=False``
+    so prefixed Open5e keys like ``a5e-ag``, ``a5e-ddg``, ``toh``, and ``tdcs``
+    are never accidentally seeded as core SRD content.
+    """
     src = (source_document or "seed").strip().lower()
     if allowed_sources is not None:
         return src in {s.strip().lower() for s in allowed_sources}
     if include_third_party:
         return True
-    if src in THIRD_PARTY_SOURCES:
-        return False
-    return True
+    return src in CORE_SOURCES
 
 
 # ---------------------------------------------------------------------------

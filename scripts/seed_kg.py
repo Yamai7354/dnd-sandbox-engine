@@ -428,7 +428,7 @@ def fetch_srd_cache(srd_dir: Path, *, include_third_party: bool = False) -> None
             page = _download_json(url)
             for item in page.get("results", []):
                 doc_key = str((item.get("document") or {}).get("key") or "srd-2014").lower()
-                if not include_third_party and doc_key in OPEN5E_THIRD_PARTY_DOCS:
+                if not is_source_enabled(doc_key, include_third_party=include_third_party):
                     continue
                 results.append(item)
             url = page.get("next")
