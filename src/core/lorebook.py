@@ -41,7 +41,7 @@ def save_lore_entries(db, entries: list[LoreEntry]) -> None:
 
 
 def match_lore_entries(entries: list[LoreEntry], query_text: str) -> list[LoreEntry]:
-    """Return pinned entries plus any entry whose title or keywords match ``query_text``."""
+    """Offline fallback: return pinned entries plus title/keyword matches."""
     low = (query_text or "").lower()
     matched: list[LoreEntry] = []
     for entry in entries:
@@ -54,6 +54,37 @@ def match_lore_entries(entries: list[LoreEntry], query_text: str) -> list[LoreEn
         if any(kw.strip().lower() in low for kw in entry.keywords if kw.strip()):
             matched.append(entry)
     return matched
+
+
+async def recall_lore_semantically(
+    entries: list[LoreEntry],
+    query_text: str,
+    *,
+    rerank_client=None,
+    top_n: int = 4,
+    min_score: float = 0.25,
+) -> list[LoreEntry]:
+    """Semantic-first lore recall: always include ``pinned``, then rerank the rest via ``:8804``.
+
+    Falls back to ``match_lore_entries`` only if the reranker is unavailable.
+    """
+    pinned = [e for e in entries if e.pinned]
+    candidates = [e for e in entries if not e.pinned]
+    if not candidates:
+        return pinned
+
+    if rerank_client is not None:
+        docs = [e.to_snippet() for e in candidates]
+        ranked = await rerank_client.rerank(query_text, docs, top_n=min(top_n, len(docs)))
+        if ranked is not None:
+            picked = [
+                candidates[idx]
+                for idx, score in ranked
+                if 0 <= idx < len(candidates) and score >= min_score
+            ]
+            return pinned + picked
+
+    return match_lore_entries(entries, query_text)
 
 
 def parse_lorebook_import(payload: Any) -> list[LoreEntry]:

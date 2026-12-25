@@ -25,8 +25,8 @@ from core.dm_pipeline_v2 import DMPipelineV2
 from core.lorebook import (
     LoreEntry,
     load_lore_entries,
-    match_lore_entries,
     parse_lorebook_import,
+    recall_lore_semantically,
     save_lore_entries,
 )
 from core.memory.hub import CampaignMemoryHub
@@ -270,7 +270,13 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             if query_vecs and query_vecs[0]
             else []
         )
-        lore_hits = [e.to_snippet() for e in match_lore_entries(load_lore_entries(db), body.message)]
+        lore_entries = await recall_lore_semantically(
+            load_lore_entries(db),
+            body.message,
+            rerank_client=pipeline.rerank,
+            top_n=4,
+        )
+        lore_hits = [e.to_snippet() for e in lore_entries]
         kgk_snippets = campaign_scope.recall_recent(limit=8)
         combined_snippets: list[str] = []
         for s in lore_hits + list(body.memory_snippets) + semantic_snippets + kgk_snippets:
