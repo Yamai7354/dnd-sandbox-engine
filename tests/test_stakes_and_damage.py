@@ -17,10 +17,9 @@ class _StubRouter:
         return ""
 
 
-def test_system_prompt_forbids_multiple_choice_retry_loops_and_meta_echo() -> None:
+def test_system_prompt_is_minimal_and_includes_ruleset() -> None:
     pipeline = DMPipelineV2(llm_router=_StubRouter())
     prompt = pipeline.build_system_prompt(get_preset_ruleset("dnd_5e_lite"))
-    assert "NO MULTIPLE-CHOICE MENUS" in prompt
-    assert "NO STALLING OR RETRY LOOPS" in prompt
-    assert "NO META ECHOING" in prompt
-    assert "HONOR DAMAGE & DEATH" in prompt
+    assert "Game Master" in prompt
+    assert "D&D 5e-Lite" in prompt
+    assert "HARD RULES" not in prompt
