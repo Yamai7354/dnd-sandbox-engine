@@ -21,6 +21,7 @@ import NPCPanel from './components/NPCPanel';
 import QuestPanel from './components/QuestPanel';
 import OnboardingModal from './components/OnboardingModal';
 import DevPanel from './components/DevPanel';
+import RulesPanel from './components/RulesPanel';
 
 const NAV_TABS = [
   { id: 'chat',  Icon: MessageSquare, label: 'Chat'  },
@@ -44,6 +45,7 @@ function App() {
   const [showNPCs, setShowNPCs] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(() => !localStorage.getItem('dnd_onboarded'));
   const [showDev, setShowDev] = useState(false);
+  const [showRules, setShowRules] = useState(false);
   const [activeTab, setActiveTab] = useState('chat');
 
   // Secret developer panel — Ctrl+Shift+D
@@ -90,9 +92,10 @@ function App() {
           <CharacterHUD />
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             {[
-              { label: 'Character',   active: showForge,        toggle: () => setShowForge(v => !v) },
-              { label: 'World Setup', active: showWorldBuilder,  toggle: () => setShowWorldBuilder(v => !v) },
-              { label: 'Save / Load', active: showCampaign,      toggle: () => setShowCampaign(v => !v) },
+              { label: 'Character',     active: showForge,        toggle: () => setShowForge(v => !v) },
+              { label: 'Rules & Voice', active: showRules,        toggle: () => setShowRules(v => !v) },
+              { label: 'World Setup',   active: showWorldBuilder, toggle: () => setShowWorldBuilder(v => !v) },
+              { label: 'Save / Load',   active: showCampaign,     toggle: () => setShowCampaign(v => !v) },
             ].map(({ label, active, toggle }) => (
               <button key={label} onClick={toggle} style={toggleBtnStyle(active)}>
                 {active ? `Close ${label}` : label}
@@ -103,6 +106,7 @@ function App() {
             </button>
           </div>
           {showForge && <CharacterCreator />}
+          {showRules && <RulesPanel />}
           {showWorldBuilder && <WorldBuilder />}
           {showCampaign && <CampaignManager />}
         </div>

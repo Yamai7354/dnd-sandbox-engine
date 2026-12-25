@@ -31,6 +31,14 @@ body {
   overflow-x: hidden;
 }
 
+/* Fix white-on-white native select dropdowns on dark theme */
+select,
+option,
+optgroup {
+  background-color: #13131d;
+  color: var(--text-primary);
+}
+
 /* Glassmorphism Container Utility */
 .glass-panel {
   background: var(--bg-element);

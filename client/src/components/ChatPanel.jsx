@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, User, Server } from 'lucide-react';
+import { VoiceMicButton, SpeakButton } from './VoiceControls';
 
 const API = '';
 
@@ -132,9 +133,12 @@ export default function ChatPanel() {
       <div className="chat-history" ref={scrollRef}>
         {messages.map((msg, i) => (
           <div key={i} className={`message ${msg.role}`}>
-            <div className="message-label" style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              {msg.role === 'user' ? <User size={14} /> : <Server size={14} />}
-              {msg.role === 'user' ? 'You' : 'Dungeon Master'}
+            <div className="message-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                {msg.role === 'user' ? <User size={14} /> : <Server size={14} />}
+                {msg.role === 'user' ? 'You' : 'Dungeon Master'}
+              </span>
+              {msg.role === 'dm' && msg.content && <SpeakButton text={msg.content} label="Listen" />}
             </div>
             <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
           </div>
@@ -162,6 +166,10 @@ export default function ChatPanel() {
       )}
 
       <div className="chat-input-wrapper">
+        <VoiceMicButton
+          disabled={loading}
+          onTranscript={(text) => setInput((prev) => (prev ? `${prev} ${text}` : text))}
+        />
         <input
           type="text"
           className="chat-input"
