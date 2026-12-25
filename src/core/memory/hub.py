@@ -184,10 +184,13 @@ class CampaignMemoryScope:
     def recall_recent(self, *, limit: int = 12) -> list[str]:
         """Return compact text snippets from the campaign's KGK namespace for reranking."""
         try:
-            results = self.campaign_scope.query()
+            all_stmts = getattr(self._kernel.store, "all_statements", None)
+            if not callable(all_stmts):
+                return []
+            ns_set = set(self.visible_namespaces())
+            matching = [s for s in all_stmts() if getattr(s, "namespace", None) in ns_set]
             snippets: list[str] = []
-            for res in results[-limit:]:
-                stmt = getattr(res, "statement", None)
+            for stmt in matching[-limit:]:
                 props = getattr(stmt, "properties", None) or {}
                 dm_sum = props.get("dm_summary")
                 p_in = props.get("player_input")
