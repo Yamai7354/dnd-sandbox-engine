@@ -104,7 +104,7 @@ class DMPipelineV2:
                 return choice
         return "roleplay"
 
-    async def assess_turn(self, player_input: str) -> dict[str, Any]:
+    async def assess_turn(self, player_input: str, *, genre: str = "fantasy") -> dict[str, Any]:
         """Run parallel local Decision gates (:8090) with zero extra cloud LLM tokens."""
         intent_task = self.classify_intent(player_input)
         roll_task = self.decision.decide(
@@ -121,8 +121,13 @@ class DMPipelineV2:
             kind="choice",
             options=MOOD_OPTIONS,
         )
-        intent, roll_res, diff_res, mood_res = await asyncio.gather(
-            intent_task, roll_task, diff_task, mood_task
+        rules_fit_task = self.decision.decide(
+            f"In a '{genre}' RPG, does strictly enforcing a mechanical rule/stat check fit this action "
+            f"(answer no for pure emotion, narrative transitions, or out-of-genre rules)?\nPlayer: {player_input}",
+            kind="noul",
+        )
+        intent, roll_res, diff_res, mood_res, rules_fit_res = await asyncio.gather(
+            intent_task, roll_task, diff_task, mood_task, rules_fit_task
         )
 
         needs_roll = False
@@ -134,6 +139,17 @@ class DMPipelineV2:
                 needs_roll = raw_yes.strip().lower() in ("yes", "true", "1")
             elif isinstance(roll_res.get("score"), (int, float)):
                 needs_roll = float(roll_res["score"]) >= 0.65
+
+        # Default True when :8090 is offline so normal rules still apply
+        rules_fit = True
+        if isinstance(rules_fit_res, dict):
+            rf_yes = rules_fit_res.get("answer")
+            if isinstance(rf_yes, bool):
+                rules_fit = rf_yes
+            elif isinstance(rf_yes, str):
+                rules_fit = rf_yes.strip().lower() not in ("no", "false", "0")
+            elif isinstance(rules_fit_res.get("score"), (int, float)):
+                rules_fit = float(rules_fit_res["score"]) >= 0.35
 
         difficulty = "medium"
         if isinstance(diff_res, dict):
@@ -150,6 +166,7 @@ class DMPipelineV2:
         return {
             "intent": intent,
             "needs_roll": needs_roll,
+            "rules_fit": rules_fit,
             "difficulty": difficulty,
             "scene_mood": scene_mood,
         }

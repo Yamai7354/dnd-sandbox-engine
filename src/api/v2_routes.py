@@ -56,6 +56,7 @@ from core.story_director import (
     save_director_notes,
     should_replan_director,
 )
+from core.world_generator import generate_full_world
 
 _RULESET_KEY = "active_ruleset"
 
@@ -88,6 +89,13 @@ class StreamTurnBody(BaseModel):
 class SessionZeroBody(BaseModel):
     world_idea: str
     style: str = "balanced adventure"
+
+
+class GenerateWorldBody(BaseModel):
+    concept: str
+    style: str = ""
+    world_id: str | None = None
+    apply_ruleset: bool = True
 
 
 class StartStoryBody(BaseModel):
@@ -256,12 +264,13 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
     async def dm_turn_stream(body: StreamTurnBody, request: Request):
         _check_invite_token(request)
         ruleset = _get_ruleset()
-        assessment = await pipeline.assess_turn(body.message)
+        assessment = await pipeline.assess_turn(body.message, genre=ruleset.genre)
         intent = assessment["intent"]
         scene_mood = assessment["scene_mood"]
+        rules_fit = assessment.get("rules_fit", True)
         should_roll = (
             ruleset.core_roll != "diceless"
-            and (body.roll_check or assessment["needs_roll"])
+            and (body.roll_check or (rules_fit and assessment["needs_roll"]))
         )
         roll_outcome = None
         if should_roll:
@@ -300,6 +309,12 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         _, current_loc = _load_player()
         director_notes = load_director_notes(db)
         director_text = format_director_notes_for_prompt(director_notes)
+        if not rules_fit and not body.roll_check:
+            director_text = (
+                "RULE FLEXIBILITY: Strict mechanical rules do NOT fit this beat — "
+                "prioritize natural story flow, genre logic, and player agency over forced DCs.\n\n"
+                + director_text
+            ).strip()
 
         async def _sse():
             meta = {
@@ -411,6 +426,44 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'memory_promoted': proposal.promote, 'memory_reason': proposal.reason})}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    @router.post("/world/generate")
+    async def world_generate(body: GenerateWorldBody, request: Request):
+        _check_invite_token(request)
+        world = await generate_full_world(
+            llm_router,
+            concept=body.concept,
+            style=body.style,
+            world_id=body.world_id,
+        )
+        if body.apply_ruleset:
+            _save_ruleset(world.ruleset)
+        save_director_notes(db, world.director_notes)
+        if world.clocks:
+            save_clocks(db, world.clocks)
+        if world.director_notes.starting_location:
+            _upsert(db, "player_location", world.director_notes.starting_location)
+        if world.lore_entries:
+            save_lore_entries(db, world.lore_entries)
+        edges = world.to_kg_edges()
+        if edges:
+            memory_hub.ingest_contract_edges(
+                edges,
+                export_namespaces=campaign_scope.visible_namespaces(),
+            )
+        return {
+            "world_id": world.world_id,
+            "name": world.name,
+            "genre": world.genre,
+            "tagline": world.tagline,
+            "use_srd_catalog": world.use_srd_catalog,
+            "starting_location": world.director_notes.starting_location,
+            "ruleset": world.ruleset.model_dump(),
+            "clocks": [c.model_dump() for c in world.clocks],
+            "lore_count": len(world.lore_entries),
+            "custom_equipment": [x.model_dump() for x in world.custom_equipment],
+            "custom_threats": [x.model_dump() for x in world.custom_threats],
+        }
 
     @router.get("/dm/director")
     async def get_director_notes(request: Request):
