@@ -420,6 +420,14 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 + director_text
             ).strip()
 
+        is_quiet_turn = (not should_roll) and intent in ("roleplay", "ooc") and not story_shifted
+        if is_quiet_turn:
+            director_text = (
+                "QUIET TURN: Nothing urgent is happening right now. Reply briefly (2–4 plain, natural sentences) "
+                "and do NOT invent an ambush, alarm, or emergency just to create action.\n\n"
+                + director_text
+            ).strip()
+
         async def _sse():
             meta = {
                 "type": "meta",
@@ -492,7 +500,8 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             director_updated = False
             if active_director is not None:
                 active_director.turn_counter += 1
-                if story_shifted or should_replan_director(active_director, intent=intent):
+                # Use quiet turns too — the DM quietly plans quests, NPC moves & surprises instead of blabbing
+                if is_quiet_turn or story_shifted or should_replan_director(active_director, intent=intent):
                     try:
                         all_refl = campaign_scope.recall_episodes_for_reflection(
                             limit=0,
@@ -735,9 +744,13 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         snapshot = _snapshot(player_id=body.player_id)
         director_block = format_director_notes_for_prompt(notes)
         opening_prompt = (
-            "Drop the player straight into an unforgettable *in medias res* opening scene "
-            "(2 short, vivid paragraphs). Give them immediate sensory tension, one memorable NPC "
-            "or threat already in motion, and end on a sharp choice. No preamble.\n\n"
+            "Introduce the campaign like a good human DM sitting down at the table. "
+            "Start with plain, clear context — NO alarm bells or sudden ambush yet:\n"
+            "- Where the player is and what the place actually feels like right now.\n"
+            "- Why they're here (using their background/goal/premise if given).\n"
+            "- One or two grounded details or people nearby they could check out.\n"
+            "Keep it short (2 brief, natural paragraphs), talk like a normal person, and leave it open — "
+            "do NOT give a multiple-choice list.\n\n"
             f"World / Hook: {body.world_idea or ruleset.genre}\n\n"
             f"{director_block}\n\n"
             f"{snapshot}"
