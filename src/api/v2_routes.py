@@ -73,6 +73,7 @@ class SessionZeroBody(BaseModel):
 class TtsRequest(BaseModel):
     text: str
     voice_id: str | None = None
+    model_id: str | None = None
     emotion: str | None = None
     cues: list[str] | None = None
 
@@ -325,10 +326,12 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         _check_invite_token(request)
         rs = _get_ruleset()
         voice_id = body.voice_id or rs.voice.dm_voice_id or None
+        model_id = body.model_id or rs.voice.dm_tts_model or None
         try:
             audio = await speech.synthesize(
                 body.text,
                 voice_id=voice_id,
+                model_id=model_id,
                 emotion=body.emotion,
                 cues=body.cues,
                 base_settings=rs.voice.dm_voice_settings,

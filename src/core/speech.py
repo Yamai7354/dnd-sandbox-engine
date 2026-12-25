@@ -94,6 +94,7 @@ class SpeechService:
         text: str,
         *,
         voice_id: str | None = None,
+        model_id: str | None = None,
         emotion: str | None = None,
         cues: list[str] | None = None,
         base_settings: dict[str, float] | None = None,
@@ -112,7 +113,7 @@ class SpeechService:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{target_voice}"
         payload: dict[str, Any] = {
             "text": spoken,
-            "model_id": self.tts_model,
+            "model_id": (model_id or "").strip() or self.tts_model,
             "voice_settings": settings,
         }
         async with httpx.AsyncClient(timeout=30.0, transport=transport) as client:

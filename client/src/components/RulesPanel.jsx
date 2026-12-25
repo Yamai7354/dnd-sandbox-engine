@@ -248,6 +248,21 @@ export default function RulesPanel() {
             />
           </label>
 
+          <label style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+            ElevenLabs TTS Model
+            <select
+              value={ruleset.voice?.dm_tts_model || ''}
+              onChange={(e) => saveVoiceField({ dm_tts_model: e.target.value })}
+              style={{ ...fieldStyle, marginTop: '4px' }}
+            >
+              <option value="">Default (.env)</option>
+              <option value="eleven_flash_v2_5">eleven_flash_v2_5 (fast / low latency)</option>
+              <option value="eleven_turbo_v2_5">eleven_turbo_v2_5 (balanced)</option>
+              <option value="eleven_multilingual_v2">eleven_multilingual_v2 (rich storytelling)</option>
+              <option value="eleven_v3">eleven_v3 (expressive)</option>
+            </select>
+          </label>
+
           {voices.length > 0 && (
             <label style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
               DM Audio Voice
