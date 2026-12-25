@@ -35,6 +35,13 @@ feels proactive rather than purely reactive.
 3. **Off-Screen Director Pass (gated)**
    - `should_replan_director()` triggers every **3 turns** *or* immediately on
      `travel` / `combat` intents (avoiding extra LLM calls on casual chatter).
+   - First runs `compact_old_episodes()` to roll older promoted episodes into
+     bounded `chapter_summaries` / `campaign_arc_recap` without deleting raw
+     history in `kgk.db`.
+   - Passes `campaign_scope.recall_episodes_for_reflection()` (deduplicated
+     `visited_locations` + grouped `CONTENT` / `EXPERIENCE` / current
+     `PERSPECTIVE`) so the Director reflects on what it already tried and avoids
+     repeating beats.
    - `advance_director_plan()` updates `active_threads`, `foreshadowing`,
      `next_beats`, and `secret_twists`, and returns up to 2 clock IDs to tick.
    - Completed clocks emit `clock_triggered` mechanic events so the DM and UI

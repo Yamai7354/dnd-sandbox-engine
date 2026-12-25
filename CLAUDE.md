@@ -48,10 +48,16 @@ Configured in `.env` (see `.env.example`; never print secrets):
 
 ## Key Modules & Docs
 
+- `docs/README.md` — Documentation index & quickstart.
+- `docs/architecture.md` — Full v2 system map, ports, turn cycle, and isolation.
 - `docs/kg-contracts.md` — Hub-and-spoke topology, `dnd:` namespace rules,
   dataset compatibility, and `--include-third-party` ruleset switch.
+- `docs/memory-and-admission.md` — Three-state memory (`CONTENT`/`EXPERIENCE`/
+  `PERSPECTIVE`), staged `propose → commit` admission, WAL mode, compaction.
 - `docs/story-director.md` — Session Zero Genesis Pass + gated off-screen
   planning loop (`src/core/story_director.py`).
+- `docs/world-generator-and-rules.md` — Genre-agnostic World Generator,
+  `RuleSet` presets, Lorebook, and Decision-gated `rules_fit` flexibility.
 - `src/core/memory/hub.py` — `CampaignMemoryHub` & isolation guards.
 - `src/core/memory/contracts.py` — `NodeType`, `RelationType`, source gates.
 - `src/core/ruleset.py` — Declarative `RuleSet`, 5 presets, server-side
