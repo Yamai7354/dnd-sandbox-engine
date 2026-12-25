@@ -1,14 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { Users, Plus, Minus } from 'lucide-react';
+import { Users } from 'lucide-react';
 
-const API = 'http://localhost:8000';
+const API = '';
 
 const LABEL_COLORS = {
-  Allied:     '#22c55e',
-  Friendly:   '#86efac',
-  Neutral:    'var(--text-secondary)',
+  Allied: '#22c55e',
+  Friendly: '#86efac',
+  Neutral: 'var(--text-secondary)',
   Unfriendly: '#f59e0b',
-  Hostile:    'var(--accent-red)',
+  Hostile: 'var(--accent-red)',
 };
 
 function RepBar({ score }) {
@@ -23,7 +23,6 @@ function RepBar({ score }) {
 
 export default function ReputationPanel() {
   const [factions, setFactions] = useState([]);
-  const [busy, setBusy] = useState({});
 
   const fetchRep = async () => {
     try {
@@ -37,19 +36,6 @@ export default function ReputationPanel() {
     const interval = setInterval(fetchRep, 15000);
     return () => clearInterval(interval);
   }, []);
-
-  const adjustRep = async (factionId, delta) => {
-    setBusy(prev => ({ ...prev, [factionId]: true }));
-    try {
-      await fetch(`${API}/api/reputation/update`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ faction_id: factionId, delta, reason: 'Manual adjustment' }),
-      });
-      await fetchRep();
-    } catch { /* offline */ }
-    finally { setBusy(prev => ({ ...prev, [factionId]: false })); }
-  };
 
   if (factions.length === 0) return null;
 
@@ -65,29 +51,11 @@ export default function ReputationPanel() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
         {factions.map(f => (
           <div key={f.id}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px', gap: '8px' }}>
               <span style={{ fontSize: '0.72rem', color: 'var(--text-primary)' }}>{f.name}</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                <span style={{ fontSize: '0.65rem', color: LABEL_COLORS[f.label] || 'var(--text-secondary)' }}>
-                  {f.label} · {f.reputation}
-                </span>
-                <button
-                  onClick={() => adjustRep(f.id, -5)}
-                  disabled={busy[f.id]}
-                  title="Worsen this faction's opinion of you"
-                  style={{ padding: '1px 4px', borderRadius: '3px', border: 'none', cursor: 'pointer', background: 'rgba(239,68,68,0.15)', color: '#ef4444', lineHeight: 1 }}
-                >
-                  <Minus size={9} />
-                </button>
-                <button
-                  onClick={() => adjustRep(f.id, 5)}
-                  disabled={busy[f.id]}
-                  title="Improve this faction's opinion of you"
-                  style={{ padding: '1px 4px', borderRadius: '3px', border: 'none', cursor: 'pointer', background: 'rgba(34,197,94,0.15)', color: '#22c55e', lineHeight: 1 }}
-                >
-                  <Plus size={9} />
-                </button>
-              </div>
+              <span style={{ fontSize: '0.65rem', color: LABEL_COLORS[f.label] || 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                {f.label} - {f.reputation}
+              </span>
             </div>
             <RepBar score={f.reputation} />
           </div>

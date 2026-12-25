@@ -7,9 +7,14 @@ client = TestClient(app)
 def test_api_state_endpoint():
     response = client.get("/api/state")
     assert response.status_code == 200
-    assert response.json() == {"state": "Running", "currentLocation": "The Whispering Woods"}
+    data = response.json()
+    assert data["state"] == "Running"
+    assert "currentLocation" in data
+    assert "gold" in data
 
 def test_websocket_connection():
     with client.websocket_connect("/api/ws/state") as websocket:
         data = websocket.receive_json()
-        assert data == {"currentLocation": "The Whispering Woods", "activeEntity": "Thorin Oakenshield"}
+        assert "currentLocation" in data
+        assert "gold" in data
+        assert "characterName" in data

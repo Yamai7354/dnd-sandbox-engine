@@ -13,10 +13,9 @@ services:
     volumes:
       - neo4j_data:/data
       - neo4j_logs:/logs
-      - ./neo4j.conf:/conf/neo4j.conf:ro
-      - ../build:/import:ro
+      - neo4j_import:/import
     healthcheck:
-      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "neo4j", "RETURN 1"]
+      test: ["CMD", "cypher-shell", "--no-driver-logging", "RETURN 1"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -26,3 +25,4 @@ services:
 volumes:
   neo4j_data:
   neo4j_logs:
+  neo4j_import:

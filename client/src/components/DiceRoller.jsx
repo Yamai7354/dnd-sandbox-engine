@@ -15,6 +15,7 @@ export default function DiceRoller() {
   const [skill, setSkill] = useState('');
   const [dc, setDc] = useState(12);
   const [skillResult, setSkillResult] = useState(null);
+  const [combatStatus, setCombatStatus] = useState(null);
 
   const rollDice = async (sides) => {
     setRolling(true);
@@ -27,6 +28,7 @@ export default function DiceRoller() {
       });
       const data = await res.json();
       setTimeout(() => { setResult(data); setRolling(false); }, 400);
+      setCombatStatus(null);
     } catch { setRolling(false); }
   };
 
@@ -45,6 +47,7 @@ export default function DiceRoller() {
       });
       const data = await res.json();
       setTimeout(() => { setSkillResult(data); setRolling(false); }, 400);
+      setCombatStatus(null);
     } catch { setRolling(false); }
   };
 
@@ -56,7 +59,12 @@ export default function DiceRoller() {
         body: JSON.stringify({ difficulty: 'Medium' }),
       });
       const data = await res.json();
-      if (data.error) console.warn('Combat start:', data.error);
+      if (data.error) {
+        setCombatStatus({ error: data.error });
+      } else {
+        const firstEnemy = Object.values(data.participants || {}).find(p => !p.is_player);
+        setCombatStatus({ ok: true, enemy: firstEnemy?.name || 'enemy', combatId: data.combat_id });
+      }
     } catch (err) { console.error(err); }
   };
 
@@ -145,6 +153,15 @@ export default function DiceRoller() {
           <Swords size={12} />
           Start a Fight
         </button>
+        {combatStatus && (
+          <div style={{
+            marginTop: '6px', fontSize: '0.68rem', padding: '5px 7px', borderRadius: '4px',
+            background: combatStatus.error ? 'rgba(239,68,68,0.08)' : 'rgba(34,197,94,0.08)',
+            color: combatStatus.error ? 'var(--accent-red)' : 'var(--accent-green)',
+          }}>
+            {combatStatus.error ? combatStatus.error : `Combat started: ${combatStatus.enemy}`}
+          </div>
+        )}
       </div>
     </div>
   );

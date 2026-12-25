@@ -4,6 +4,7 @@ Saves and loads in-memory engine state (inventory, journal, player gold/location
 character, story arcs) to/from the SQLite CampaignState table.
 """
 import json
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 from .database import CampaignState
@@ -67,7 +68,15 @@ def save_journal(db: Session, engine: JournalEngine):
 # ---------------------------------------------------------------------------
 
 def load_character(db: Session) -> Optional[Dict[str, Any]]:
-    return _load(db, "active_character", None)
+    character = _load(db, "active_character", None)
+    if character:
+        # Ensure fields added after initial release are always present
+        character.setdefault("status_effects", [])
+        character.setdefault("xp", 0)
+        character.setdefault("spell_slots_remaining", {})
+        character.setdefault("spell_slots_max", {})
+        character.setdefault("skill_uses", {})
+    return character
 
 
 def load_story_arcs(db: Session) -> List[Dict[str, Any]]:
@@ -79,7 +88,11 @@ def load_inventory(db: Session) -> InventoryEngine:
     raw = _load(db, "inventory_items", [])
     for item_dict in raw:
         try:
-            engine.items.append(InventoryItem(**item_dict))
+            item = InventoryItem(**item_dict)
+            engine.items.append(item)
+            # Restore equipped slot so the equipped dict survives server restarts
+            if item.equipped and item.slot and item.slot in engine.equipped:
+                engine.equipped[item.slot] = item
         except Exception:
             pass
     return engine
@@ -151,6 +164,32 @@ def save_world_intrusion(db: Session, event: str) -> None:
 
 def load_world_intrusion(db: Session) -> str:
     return _load(db, "dm_pending_world_intrusion", "")
+
+def load_mechanic_events(db: Session) -> List[Dict[str, Any]]:
+    return _load(db, "mechanic_events", [])
+
+def save_mechanic_events(db: Session, events: List[Dict[str, Any]]) -> None:
+    _upsert(db, "mechanic_events", events[-50:])
+
+def record_mechanic_event(
+    db: Session,
+    event_type: str,
+    title: str,
+    summary: str,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    event = {
+        "id": f"EVT-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}",
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "type": event_type,
+        "title": title,
+        "summary": summary,
+        "payload": payload or {},
+    }
+    events = load_mechanic_events(db)
+    events.append(event)
+    save_mechanic_events(db, events)
+    return event
 
 
 def load_journal(db: Session) -> JournalEngine:

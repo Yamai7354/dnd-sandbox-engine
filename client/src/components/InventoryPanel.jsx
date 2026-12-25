@@ -29,8 +29,8 @@ export default function InventoryPanel() {
   const fetchInventory = async () => {
     try {
       const [invRes, goldRes] = await Promise.all([
-        fetch('http://127.0.0.1:8000/api/inventory'),
-        fetch('http://127.0.0.1:8000/api/trade/gold'),
+        fetch('/api/inventory'),
+        fetch('/api/trade/gold'),
       ]);
       if (invRes.ok) setInventory(await invRes.json());
       if (goldRes.ok) {
@@ -51,7 +51,7 @@ export default function InventoryPanel() {
   const handleEquip = async (itemId, slot) => {
     setEquipTarget(null);
     try {
-      await fetch('http://127.0.0.1:8000/api/inventory/equip', {
+      await fetch('/api/inventory/equip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ item_id: itemId, slot }),
@@ -62,7 +62,7 @@ export default function InventoryPanel() {
 
   const handleUnequip = async (itemId) => {
     try {
-      await fetch(`http://127.0.0.1:8000/api/inventory/unequip?item_id=${itemId}`, { method: 'POST' });
+      await fetch(`/api/inventory/unequip?item_id=${itemId}`, { method: 'POST' });
       fetchInventory();
     } catch (err) { console.error(err); }
   };
@@ -105,7 +105,7 @@ export default function InventoryPanel() {
             <div style={{ height: '4px', background: 'rgba(255,255,255,0.1)', borderRadius: '2px' }}>
               <div style={{
                 height: '100%',
-                width: `${(inventory.total_weight / inventory.max_weight) * 100}%`,
+                width: `${Math.min(100, (inventory.total_weight / inventory.max_weight) * 100)}%`,
                 background: inventory.total_weight / inventory.max_weight > 0.8 ? 'var(--accent-red)' : 'var(--accent-blue)',
                 borderRadius: '2px',
                 transition: 'width 0.3s',

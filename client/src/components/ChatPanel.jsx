@@ -61,8 +61,10 @@ export default function ChatPanel() {
       let dmContent = '';
       let firstToken = true;
       let buffer = '';
+      let streamDone = false;
+      let streamError = false;
 
-      while (true) {
+      outer: while (true) {
         const { done, value } = await reader.read();
         if (done) break;
 
@@ -72,32 +74,34 @@ export default function ChatPanel() {
 
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.error) throw new Error('DM stream error');
-            if (data.done) {
-              if (data.suggestions?.length) setSuggestions(data.suggestions);
-              break;
+          // Parse JSON separately so malformed lines don't mask real events.
+          let data;
+          try { data = JSON.parse(line.slice(6)); } catch { continue; }
+
+          if (data.error) { streamError = true; break outer; }
+          if (data.done) {
+            if (data.suggestions?.length) setSuggestions(data.suggestions);
+            streamDone = true;
+            break outer; // exit both loops — server is done
+          }
+          if (data.token) {
+            dmContent += data.token;
+            if (firstToken) {
+              firstToken = false;
+              setLoading(false);
+              setMessages(prev => [...prev, { role: 'dm', content: dmContent }]);
+            } else {
+              setMessages(prev => {
+                const msgs = [...prev];
+                msgs[msgs.length - 1] = { role: 'dm', content: dmContent };
+                return msgs;
+              });
             }
-            if (data.token) {
-              dmContent += data.token;
-              if (firstToken) {
-                firstToken = false;
-                setLoading(false);
-                setMessages(prev => [...prev, { role: 'dm', content: dmContent }]);
-              } else {
-                setMessages(prev => {
-                  const msgs = [...prev];
-                  msgs[msgs.length - 1] = { role: 'dm', content: dmContent };
-                  return msgs;
-                });
-              }
-            }
-          } catch { /* skip malformed SSE lines */ }
+          }
         }
       }
 
-      // Stream ended with no content — show fallback
+      // Stream ended with no content (error or empty) — show fallback
       if (firstToken) {
         setMessages(prev => [
           ...prev,

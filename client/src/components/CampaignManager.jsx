@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Save, Upload, Download, Loader2, CheckCircle2, FolderOpen } from 'lucide-react';
 
-const API = 'http://localhost:8000';
+const API = '';
 
 export default function CampaignManager() {
   const [slots, setSlots] = useState([]);

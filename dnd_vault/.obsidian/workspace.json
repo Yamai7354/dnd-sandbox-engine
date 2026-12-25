@@ -41,6 +41,54 @@
             "state": {
               "type": "markdown",
               "state": {
+                "file": "Notes/First playthrough check.md",
+                "mode": "source",
+                "source": false,
+                "backlinks": true,
+                "backlinkOpts": {
+                  "collapseAll": false,
+                  "extraContext": false,
+                  "sortOrder": "alphabetical",
+                  "showSearch": false,
+                  "searchQuery": "",
+                  "backlinkCollapsed": false,
+                  "unlinkedCollapsed": true
+                }
+              },
+              "icon": "lucide-file",
+              "title": "First playthrough check"
+            }
+          },
+          {
+            "id": "8d9e8aab65e4e1b6",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "Notes/First playthrough check.md",
+                "mode": "source",
+                "source": false,
+                "backlinks": true,
+                "backlinkOpts": {
+                  "collapseAll": false,
+                  "extraContext": false,
+                  "sortOrder": "alphabetical",
+                  "showSearch": false,
+                  "searchQuery": "",
+                  "backlinkCollapsed": false,
+                  "unlinkedCollapsed": true
+                }
+              },
+              "icon": "lucide-file",
+              "title": "First playthrough check"
+            }
+          },
+          {
+            "id": "692503568d9967a1",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
                 "file": "Notes/Community Orchestration.md",
                 "mode": "source",
                 "source": false,
@@ -60,7 +108,7 @@
             }
           }
         ],
-        "currentTab": 2
+        "currentTab": 4
       }
     ],
     "direction": "vertical"
@@ -80,7 +128,9 @@
               "type": "file-explorer",
               "state": {
                 "sortOrder": "alphabetical",
-                "autoReveal": false
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
               },
               "icon": "lucide-folder-closed",
               "title": "Files"
@@ -196,12 +246,12 @@
               "type": "outline",
               "state": {
                 "file": "Notes/Community Orchestration.md",
-                "followCursor": false,
+                "followCursor": true,
                 "showSearch": false,
                 "searchQuery": ""
               },
               "icon": "lucide-list",
-              "title": "Outline of Community Orchestration"
+              "title": "Outline"
             }
           }
         ],
@@ -224,8 +274,22 @@
       "workspaces:Manage workspace layouts": false
     }
   },
-  "active": "49078d5d27314f69",
+  "active": "692503568d9967a1",
   "lastOpenFiles": [
+    "Notes/First playthrough check.md",
+    "Notes/Ideas.md",
+    "Notes/Planning/Roadmap/Phase 1 Roadmap.md",
+    "Mindmap.canvas",
+    "Character Generator Plan.md",
+    "Notes/Models.md",
+    "Factions/The_Ravens_Claw.md",
+    "Factions/Shadowhand_Syndicate.md",
+    "Map Generator/Locations/Settlement/test.md",
+    "Notes/Community Orchestration.md",
+    "Factions",
+    "Map Generator/Locations/Settlement",
+    "Map Generator/Locations",
+    "Map Generator",
     "Notes/Planning/Jira Tickets/Phase 11 World and NPC Depth.md",
     "Notes/Planning/Jira Tickets/Phase 11 World and NPC Depth.md.tmp.25536.270de4639813",
     "Notes/Planning/Jira Tickets/Phase 10 Combat and Progression.md",
@@ -235,36 +299,22 @@
     "Notes/Planning/Project Status Report.md",
     "Notes/Planning/Project Status Report.md.tmp.25536.b455c63ba721",
     "Notes/Planning/Features.md",
-    "Notes/Planning/Roadmap/Phase 1 Roadmap.md",
     "Notes/Planning/Jira Tickets/Phase 7 Character Generator.md",
     "Notes/Planning/Jira Tickets/Phase 8 Story Generator.md",
     "Notes/Planning/Jira Tickets/Phase 6B Gameplay.md",
     "Notes/Planning/Jira Tickets/Phase 6A Gameplay.md",
-    "Mindmap.canvas",
     "Notes/Planning/Jira Tickets/Phase 5 Forge Generator.md",
-    "Notes/Community Orchestration.md",
     "Notes/Planning/Jira Tickets/Phase 4 Dungeon Master.md",
     "Notes/Planning/Jira Tickets/Phase 3 Community State Engine.md",
     "Notes/Planning/Jira Tickets/Phase 2 World State Engine.md",
     "Notes/Planning/Jira Tickets/Phase 1 Core System Architecture.md",
     "Notes/Planning/Jira Tickets/Phase 1 Core System.md",
     "Notes/Planning/Jira Tickets/Phase 2 World Generator.md",
-    "Notes/Models.md",
     "NPC Generator",
     "Mission Generator",
-    "Missions",
-    "NPCs",
-    "Characters",
-    "Worlds",
     "Notes/Planning/Jira Tickets/World Generator Epics.md",
-    "World Generator/World Generator Epics.md",
-    "copilot/copilot-conversations/Lead_Ball_Hits_First@20260412_024050.md",
-    "copilot/copilot-conversations/Feature-Based_Mindmap_Expansion_Ideas@20260412_014752.md",
-    "Notes/Planning/Untitled Kanban.md",
     "Untitled 1.canvas",
     "Untitled.canvas",
-    "Notes/Planning/Jira Tickets/Phase 1 Jira Tickets.md",
-    "copilot/copilot-custom-prompts/Clip Web Page.md",
     "Map Generator/Untitled.canvas"
   ]
 }

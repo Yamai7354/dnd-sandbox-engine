@@ -64,7 +64,7 @@ export default function NotificationToast() {
           <div style={{ paddingTop: '2px', flexShrink: 0 }}>{ICONS[t.type] || ICONS.info}</div>
           <div className="toast-content" style={{ flex: 1, minWidth: 0 }}>
             <h4 style={{ margin: 0, fontSize: '0.8rem' }}>{t.title}</h4>
-            <p style={{ margin: 0, fontSize: '0.72rem', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <p style={{ margin: 0, fontSize: '0.72rem', color: 'var(--text-secondary)', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
               {t.message}
             </p>
           </div>

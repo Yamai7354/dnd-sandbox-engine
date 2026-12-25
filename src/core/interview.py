@@ -31,6 +31,217 @@ STEP_PROMPTS = {
     "hooks": "Who does your character care about — and who do they have unfinished business with?",
 }
 
+CHOICE_LIBRARY = {
+    "concept": [
+        {
+            "label": "Oathbound Champion",
+            "summary": "A visible hero who steps forward when everyone else hesitates.",
+            "pros": ["Easy party anchor", "Strong moral clarity", "Great for bold scenes"],
+            "cons": ["Enemies notice you first", "Secrets are harder to keep"],
+            "hook": "Someone will eventually test what your oath is worth.",
+            "answer": "An oathbound champion: brave, visible, protective, and haunted by the cost of keeping promises.",
+        },
+        {
+            "label": "Clever Knife",
+            "summary": "A charming problem-solver who wins with nerve, secrets, and timing.",
+            "pros": ["Excellent in intrigue", "Flexible in danger", "Strong social play"],
+            "cons": ["Trust can be fragile", "Plans may backfire loudly"],
+            "hook": "You know a secret that powerful people would kill to bury.",
+            "answer": "A clever knife: charming, slippery, daring, and always one secret ahead of trouble.",
+        },
+        {
+            "label": "Wild-Touched Mystic",
+            "summary": "A strange wanderer tied to old magic, omens, spirits, or forbidden stars.",
+            "pros": ["Memorable presence", "Great mystery hooks", "Strong magic identity"],
+            "cons": ["Normal society may distrust you", "Power comes with weird obligations"],
+            "hook": "The source of your power wants something back.",
+            "answer": "A wild-touched mystic: uncanny, instinctive, magical, and bound to a force that is not finished with them.",
+        },
+    ],
+    "race": [
+        {
+            "label": "Human",
+            "summary": "Ambitious, adaptable, and easy to tie into any faction or homeland.",
+            "pros": ["Fits any class", "Grounded roleplay", "Many social doors open"],
+            "cons": ["Less naturally exotic", "Needs a sharper personal angle"],
+            "hook": "Your ordinary name is attached to an extraordinary rumor.",
+            "answer": "Human, with ambition and a personal reputation that is starting to outrun them.",
+        },
+        {
+            "label": "Elf",
+            "summary": "Graceful, long-lived, and carrying old memories into present trouble.",
+            "pros": ["Strong magic/stealth flavor", "Ancient ties", "Elegant social contrast"],
+            "cons": ["Old grudges follow you", "You may feel distant from shorter-lived allies"],
+            "hook": "You recognize a symbol everyone else thinks is forgotten.",
+            "answer": "Elf, shaped by old history, keen senses, and a memory that makes the current crisis personal.",
+        },
+        {
+            "label": "Tiefling",
+            "summary": "Marked by infernal legacy, impossible to ignore, and built for dramatic entrances.",
+            "pros": ["Instant visual identity", "Great outsider story", "Strong charisma angle"],
+            "cons": ["Prejudice follows you", "Your bloodline invites assumptions"],
+            "hook": "A fiendish name from your lineage has started appearing in fresh contracts.",
+            "answer": "Tiefling, magnetic and mistrusted, with an infernal legacy they intend to define on their own terms.",
+        },
+    ],
+    "character_class": [
+        {
+            "label": "Fighter",
+            "summary": "A disciplined weapon master who turns pressure into decisive action.",
+            "pros": ["Reliable in combat", "Easy to learn", "Looks heroic fast"],
+            "cons": ["Needs roleplay spice outside combat", "Problems can tempt a direct solution"],
+            "hook": "Your signature fighting style is recognized by an old enemy.",
+            "answer": "Fighter, a decisive weapon master whose training carries a recognizable history.",
+        },
+        {
+            "label": "Rogue",
+            "summary": "A precise operator who finds the weak point in locks, lies, and monsters.",
+            "pros": ["Great skills", "Excellent scouting", "Big dramatic turns"],
+            "cons": ["Fragile if cornered", "Suspicion comes naturally"],
+            "hook": "You stole something small that points to something enormous.",
+            "answer": "Rogue, a precise and daring operator who survives by finding the weak point first.",
+        },
+        {
+            "label": "Wizard",
+            "summary": "A scholar of dangerous truths who can reshape the battlefield with preparation.",
+            "pros": ["Huge magic variety", "Great lore hooks", "Power grows dramatically"],
+            "cons": ["Vulnerable early", "Preparation matters"],
+            "hook": "Your spellbook contains a page that writes back.",
+            "answer": "Wizard, a dangerous scholar with a spellbook full of answers that create new problems.",
+        },
+    ],
+    "stats": [
+        {
+            "label": "Powerhouse",
+            "summary": "Win by hitting hard, standing firm, and making danger regret choosing you.",
+            "pros": ["Strong combat identity", "High physical confidence", "Clear spotlight moments"],
+            "cons": ["Subtle problems may be trickier", "Magic and intrigue can expose gaps"],
+            "hook": "Your strength once saved someone, or ruined everything.",
+            "answer": "They should excel at strength, endurance, and direct combat pressure.",
+        },
+        {
+            "label": "Shadow Specialist",
+            "summary": "Win by moving first, vanishing fast, and turning the environment into a weapon.",
+            "pros": ["Great stealth", "Strong exploration", "Creative problem solving"],
+            "cons": ["Can struggle when trapped", "Team plans need coordination"],
+            "hook": "You can enter one place in the world that no one else can.",
+            "answer": "They should excel at stealth, agility, scouting, and precise timing.",
+        },
+        {
+            "label": "Silver Tongue",
+            "summary": "Win by reading people, shifting rooms, and making enemies hesitate.",
+            "pros": ["Powerful social play", "Great leadership", "Opens non-combat routes"],
+            "cons": ["Not every monster negotiates", "Lies can become future debts"],
+            "hook": "Someone believed your lie so completely it became your problem.",
+            "answer": "They should excel at charisma, persuasion, deception, and reading people.",
+        },
+    ],
+    "backstory": [
+        {
+            "label": "Last Survivor",
+            "summary": "You carry the memory of a fallen crew, village, order, or family.",
+            "pros": ["Immediate emotional drive", "Clear enemies/allies", "Strong heroic stakes"],
+            "cons": ["Heavy past", "Revenge can narrow choices"],
+            "hook": "One person from that disaster may still be alive.",
+            "answer": "They were shaped by surviving a disaster that took people they loved, and they still need answers.",
+        },
+        {
+            "label": "Disgraced Insider",
+            "summary": "You once belonged to power, then lost your place, title, or protection.",
+            "pros": ["Built-in intrigue", "Useful contacts", "Personal redemption arc"],
+            "cons": ["Old rivals know your habits", "Your name can close doors"],
+            "hook": "The people who cast you out now need your help.",
+            "answer": "They came from an influential circle but were disgraced, exiled, or blamed for something unresolved.",
+        },
+        {
+            "label": "Debt-Bound Wanderer",
+            "summary": "You owe a life, a fortune, a favor, or a promise that keeps catching up.",
+            "pros": ["Flexible motivation", "Easy quest hooks", "Great moral pressure"],
+            "cons": ["Obligations interrupt plans", "Patrons may demand ugly favors"],
+            "hook": "The debt holder just changed the terms.",
+            "answer": "They are a wanderer carrying a dangerous debt, promise, or favor that cannot be ignored forever.",
+        },
+    ],
+    "alignment": [
+        {
+            "label": "Principled Mercy",
+            "summary": "You believe people can be better, but you are not naive about the cost.",
+            "pros": ["Strong party trust", "Heroic choices feel meaningful", "Good NPC bonds"],
+            "cons": ["Mercy can be exploited", "Hard calls hurt more"],
+            "hook": "You once spared someone who became dangerous.",
+            "answer": "They lean good: merciful and principled, but willing to make hard calls when lives are on the line.",
+        },
+        {
+            "label": "Necessary Chaos",
+            "summary": "You break bad systems, ignore rotten rules, and improvise under fire.",
+            "pros": ["Exciting choices", "Strong rebel energy", "Great for heists and rescues"],
+            "cons": ["Authorities become recurring problems", "Plans can become messy"],
+            "hook": "A law you broke saved lives, and someone powerful hates that.",
+            "answer": "They lean chaotic good or chaotic neutral: suspicious of authority, loyal to people over rules.",
+        },
+        {
+            "label": "Cold Ledger",
+            "summary": "You track debts, outcomes, and survival before sentiment.",
+            "pros": ["Sharp moral tension", "Useful pragmatism", "Great antihero edge"],
+            "cons": ["Trust must be earned", "Compassion may arrive late"],
+            "hook": "One old calculation still keeps you awake.",
+            "answer": "They are pragmatic and morally grey, judging choices by cost, leverage, and survival.",
+        },
+    ],
+    "equipment": [
+        {
+            "label": "Battle-Scarred Kit",
+            "summary": "Weapons, armor, and practical tools that say you have survived real danger.",
+            "pros": ["Combat-ready", "Visually grounded", "Easy to justify in scenes"],
+            "cons": ["Less subtle", "Gear marks you as trouble"],
+            "hook": "One item bears the mark of a battle you never talk about.",
+            "answer": "Battle-worn weapons, practical armor, and one marked item from a fight they survived.",
+        },
+        {
+            "label": "Thief's Little Miracles",
+            "summary": "Lockpicks, hidden blades, disguises, and small objects with big consequences.",
+            "pros": ["Great utility", "Fun creative options", "Strong intrigue flavor"],
+            "cons": ["Suspicious if found", "Not built for a fair fight"],
+            "hook": "A stolen trinket is more important than it looks.",
+            "answer": "Lockpicks, a concealed weapon, disguises or tools, and one stolen object with hidden importance.",
+        },
+        {
+            "label": "Arcane Relic",
+            "summary": "A focus, charm, book, or heirloom that makes your magic feel personal.",
+            "pros": ["Strong signature image", "Great mystery", "Easy spell flavor"],
+            "cons": ["May attract magical attention", "Losing it would hurt"],
+            "hook": "The relic sometimes reacts before danger appears.",
+            "answer": "An arcane focus or heirloom, travel gear, and a relic that seems to know more than it should.",
+        },
+    ],
+    "hooks": [
+        {
+            "label": "Beloved in Danger",
+            "summary": "Someone matters enough that their safety can change your plans.",
+            "pros": ["Immediate emotional stakes", "Clear heroic drive", "Great recurring NPC"],
+            "cons": ["Enemies can pressure you", "Rescue choices may conflict with party goals"],
+            "hook": "They sent a message that sounds wrong in a way only you notice.",
+            "answer": "They care about someone vulnerable or missing, and that person may be in danger now.",
+        },
+        {
+            "label": "Unfinished Rivalry",
+            "summary": "Someone beat, betrayed, exposed, or escaped you, and the score is not settled.",
+            "pros": ["Built-in antagonist", "Personal tension", "Easy dramatic reveals"],
+            "cons": ["Pride can cloud judgment", "The rival knows how to bait you"],
+            "hook": "Your rival has started using your name.",
+            "answer": "They have unfinished business with a rival who knows exactly how to hurt their pride.",
+        },
+        {
+            "label": "Forbidden Promise",
+            "summary": "You swore to do something dangerous, secret, or morally complicated.",
+            "pros": ["Strong campaign direction", "Great dilemmas", "Makes choices consequential"],
+            "cons": ["The promise may cost you", "Keeping it secret creates pressure"],
+            "hook": "The promise comes due sooner than expected.",
+            "answer": "They are bound by a forbidden promise that could protect someone or destroy their reputation.",
+        },
+    ],
+}
+
 # In-memory session store
 _sessions: Dict[str, Dict[str, Any]] = {}
 
@@ -53,6 +264,7 @@ def start_session() -> Dict[str, Any]:
         "session_id": session_id,
         "step": INTERVIEW_STEPS[0],
         "question": STEP_PROMPTS["concept"],
+        "choices": _get_choices("concept", {}),
         "progress": f"1/{len(INTERVIEW_STEPS)}",
     }
 
@@ -88,9 +300,16 @@ async def process_answer(session_id: str, answer: str, llm: ModelRouter) -> Dict
         "session_id": session_id,
         "step": next_step,
         "question": question,
+        "choices": _get_choices(next_step, session["answers"]),
         "progress": f"{progress_num}/{len(INTERVIEW_STEPS)}",
         "complete": False,
     }
+
+
+def _get_choices(step: str, answers: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Return curated choice cards for the current interview step."""
+    choices = CHOICE_LIBRARY.get(step, [])
+    return [dict(choice) for choice in choices]
 
 
 async def _generate_question(step: str, answers: Dict[str, str], llm: ModelRouter) -> str:
@@ -136,6 +355,54 @@ def _stat_modifier(score: int) -> int:
     return (score - 10) // 2
 
 
+def _build_signature_perk(answers: Dict[str, str], data: Dict[str, Any]) -> Dict[str, str]:
+    """Create one distinctive play hook from the interview answers."""
+    character_class = data.get("character_class") or answers.get("character_class") or "Adventurer"
+    concept = answers.get("concept", "a dangerous reputation")
+    hooks = answers.get("hooks", "unfinished business")
+
+    class_hooks = {
+        "Fighter": ("Opening Stance", "Once per scene, name the fighting lesson this moment reminds you of to spot the cleanest way into danger."),
+        "Wizard": ("Marginalia That Moves", "Your notes occasionally rearrange into a clue about magic, history, or a hidden pattern nearby."),
+        "Rogue": ("Trouble's Favorite Key", "When a lock, lie, or escape route matters, you can identify the riskiest shortcut before anyone else sees it."),
+        "Cleric": ("Answered Under Breath", "A quiet prayer can reveal who is hurting most in a tense room."),
+        "Paladin": ("Oath on the Air", "When you state a promise aloud, honest witnesses can feel whether you mean it."),
+        "Ranger": ("Known by the Trail", "Tracks, weather, and local rumors point you toward the creature or person most out of place."),
+        "Bard": ("Room-Turning Line", "Once per scene, a perfectly timed phrase can shift an audience from hostile to curious."),
+        "Druid": ("Wild Omen", "Small natural signs warn you when a place has been poisoned, cursed, or spiritually disturbed."),
+        "Barbarian": ("Scarred Warning", "An old scar aches when someone nearby is about to choose violence."),
+        "Sorcerer": ("Bloodline Flare", "Your magic leaves a signature sign that can intimidate, inspire, or reveal your heritage."),
+        "Warlock": ("Patron's Tell", "Your patron marks people who are useful, doomed, or lying, though never for free."),
+        "Monk": ("Still Point", "In chaos, you can find the one person or object everything is turning around."),
+    }
+    name, description = class_hooks.get(character_class, (
+        "Legend in the Making",
+        "Once per session, your reputation creates a useful complication before you even enter the room.",
+    ))
+
+    return {
+        "name": name,
+        "description": description,
+        "story_trigger": f"Tie it to {concept} and pressure it through {hooks}.",
+    }
+
+
+def _ensure_signature_fields(answers: Dict[str, str], data: Dict[str, Any]) -> None:
+    perk = data.get("signature_perk")
+    if not isinstance(perk, dict) or not perk.get("name") or not perk.get("description"):
+        data["signature_perk"] = _build_signature_perk(answers, data)
+
+    if not data.get("signature_hook"):
+        data["signature_hook"] = data["signature_perk"].get("story_trigger", "")
+
+
+def _infer_character_class(raw_value: str) -> str:
+    for class_name in _CLASS_STAT_SEEDS:
+        if class_name.lower() in (raw_value or "").lower():
+            return class_name
+    return raw_value or "Fighter"
+
+
 # Default stat arrays by class focus
 _CLASS_STAT_SEEDS = {
     "Fighter":   {"strength": 16, "dexterity": 13, "constitution": 15, "intelligence": 10, "wisdom": 11, "charisma": 10},
@@ -173,6 +440,8 @@ Based on these answers, generate a complete character profile as strictly format
 - "bonds": list of 1-2 things they care about (from hooks answer)
 - "flaws": list of 1 believable flaw
 - "starting_equipment": list of 2-3 item names from their equipment answer
+- "signature_perk": object with "name", "description", and "story_trigger"; make it a distinctive level-1 narrative perk that follows from their class, concept, and hooks
+- "signature_hook": one punchy sentence explaining how the DM should pressure or spotlight that perk in play
 - "ally": short string — who they care about from hooks
 - "rival": short string — their unfinished business
 """
@@ -187,7 +456,8 @@ Based on these answers, generate a complete character profile as strictly format
         data = json.loads(clean)
 
         # Compute numeric stats from class defaults (IX-2)
-        char_class = data.get("character_class", "Fighter")
+        char_class = _infer_character_class(data.get("character_class", "Fighter"))
+        data["character_class"] = char_class
         base_stats = dict(_CLASS_STAT_SEEDS.get(char_class, _DEFAULT_STATS))
         modifiers = {k: _stat_modifier(v) for k, v in base_stats.items()}
 
@@ -207,14 +477,15 @@ Based on these answers, generate a complete character profile as strictly format
         data["ac"] = 10 + dex_mod
         data["level"] = 1
         data["xp"] = 0
+        _ensure_signature_fields(answers, data)
 
         return data
 
     except Exception as e:
         print(f"Interview finalization error: {e}")
-        char_class = answers.get("character_class", "Fighter")
+        char_class = _infer_character_class(answers.get("character_class", "Fighter"))
         base_stats = dict(_CLASS_STAT_SEEDS.get(char_class, _DEFAULT_STATS))
-        return {
+        data = {
             "name": "Unknown Hero",
             "race": answers.get("race", "Human"),
             "character_class": char_class,
@@ -228,6 +499,8 @@ Based on these answers, generate a complete character profile as strictly format
             "starting_equipment": [], "ally": "", "rival": "",
             "xp": 0,
         }
+        _ensure_signature_fields(answers, data)
+        return data
 
 
 def get_session(session_id: str) -> Optional[Dict[str, Any]]:

@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { UserPlus, Sparkles, Loader2, MessageCircle, ChevronRight } from 'lucide-react';
 
-const API = 'http://localhost:8000';
+const API = '';
 
 // ── Interview Mode ──────────────────────────────────────────────
 function InterviewMode() {
   const [sessionId, setSessionId] = useState(null);
   const [question, setQuestion] = useState('');
+  const [choices, setChoices] = useState([]);
   const [progress, setProgress] = useState('');
   const [answer, setAnswer] = useState('');
   const [loading, setLoading] = useState(false);
@@ -19,6 +20,7 @@ function InterviewMode() {
       const data = await res.json();
       setSessionId(data.session_id);
       setQuestion(data.question);
+      setChoices(data.choices || []);
       setProgress(data.progress);
     } catch (err) {
       console.error('Interview start failed', err);
@@ -39,8 +41,10 @@ function InterviewMode() {
       const data = await res.json();
       if (data.complete) {
         setCharacter(data.character);
+        setChoices([]);
       } else {
         setQuestion(data.question);
+        setChoices(data.choices || []);
         setProgress(data.progress);
         setAnswer('');
       }
@@ -69,8 +73,24 @@ function InterviewMode() {
         {character.rival && (
           <div style={{ fontSize: '0.7rem', color: '#ef4444', marginTop: '2px' }}>Rival: {character.rival}</div>
         )}
+        {character.signature_perk && (
+          <div style={{ marginTop: '10px', padding: '8px', borderRadius: '6px', background: 'rgba(250,204,21,0.09)', border: '1px solid rgba(250,204,21,0.25)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.72rem', fontWeight: 700, color: '#facc15' }}>
+              <Sparkles size={13} />
+              Signature Perk: {character.signature_perk.name}
+            </div>
+            <p style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', margin: '5px 0 0', lineHeight: '1.35' }}>
+              {character.signature_perk.description}
+            </p>
+          </div>
+        )}
+        {character.signature_hook && (
+          <div style={{ fontSize: '0.68rem', color: '#c4b5fd', marginTop: '7px', lineHeight: '1.35' }}>
+            Story Hook: {character.signature_hook}
+          </div>
+        )}
         <button
-          onClick={() => { setCharacter(null); setSessionId(null); setQuestion(''); }}
+          onClick={() => { setCharacter(null); setSessionId(null); setQuestion(''); setChoices([]); setAnswer(''); }}
           style={{ marginTop: '8px', fontSize: '0.7rem', background: 'none', border: '1px solid #333', color: '#666', padding: '4px 8px', borderRadius: '4px', cursor: 'pointer' }}
         >
           Start Over
@@ -97,6 +117,18 @@ function InterviewMode() {
     );
   }
 
+  const choiceCardStyle = (selected) => ({
+    width: '100%',
+    textAlign: 'left',
+    padding: '8px',
+    borderRadius: '6px',
+    border: selected ? '1px solid rgba(250,204,21,0.55)' : '1px solid rgba(255,255,255,0.1)',
+    background: selected ? 'rgba(250,204,21,0.1)' : 'rgba(255,255,255,0.04)',
+    color: 'var(--text-primary)',
+    cursor: 'pointer',
+    transition: '0.18s',
+  });
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
       <div style={{ fontSize: '0.65rem', color: 'var(--text-secondary)', textAlign: 'right' }}>
@@ -105,13 +137,51 @@ function InterviewMode() {
       <div style={{ fontSize: '0.8rem', color: 'var(--text-primary)', lineHeight: '1.4', padding: '8px', background: 'rgba(255,255,255,0.04)', borderRadius: '6px' }}>
         {question}
       </div>
+      {choices.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          {choices.map((choice) => {
+            const selected = answer === choice.answer;
+            return (
+              <button
+                key={choice.label}
+                type="button"
+                onClick={() => setAnswer(choice.answer)}
+                style={choiceCardStyle(selected)}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', alignItems: 'center' }}>
+                  <span style={{ fontSize: '0.76rem', fontWeight: 800, color: selected ? '#facc15' : 'var(--text-primary)' }}>
+                    {choice.label}
+                  </span>
+                  <span style={{ fontSize: '0.62rem', color: '#93c5fd', whiteSpace: 'nowrap' }}>
+                    {selected ? 'Chosen' : 'Pick'}
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', lineHeight: '1.35', marginTop: '4px' }}>
+                  {choice.summary}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', marginTop: '7px' }}>
+                  <div style={{ fontSize: '0.64rem', color: '#86efac', lineHeight: '1.3' }}>
+                    <strong>Upside:</strong> {(choice.pros || []).join(', ')}
+                  </div>
+                  <div style={{ fontSize: '0.64rem', color: '#fca5a5', lineHeight: '1.3' }}>
+                    <strong>Tradeoff:</strong> {(choice.cons || []).join(', ')}
+                  </div>
+                </div>
+                <div style={{ fontSize: '0.64rem', color: '#c4b5fd', lineHeight: '1.3', marginTop: '6px' }}>
+                  Spark: {choice.hook}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
       <div style={{ display: 'flex', gap: '6px' }}>
         <input
           type="text"
           value={answer}
           onChange={(e) => setAnswer(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && submitAnswer()}
-          placeholder="Your answer..."
+          placeholder="Pick a card or write your own twist..."
           style={{
             flex: 1, padding: '6px', borderRadius: '4px',
             background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)',
@@ -210,6 +280,22 @@ function QuickForgeMode() {
           <div style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--accent-blue)' }}>{result.name}</div>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', fontStyle: 'italic' }}>{result.alignment} {result.race} {result.character_class}</div>
           <p style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '8px', lineHeight: '1.4' }}>{result.backstory}</p>
+          {result.signature_perk && (
+            <div style={{ marginTop: '10px', padding: '8px', borderRadius: '6px', background: 'rgba(250,204,21,0.09)', border: '1px solid rgba(250,204,21,0.25)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.72rem', fontWeight: 700, color: '#facc15' }}>
+                <Sparkles size={13} />
+                Signature Perk: {result.signature_perk.name}
+              </div>
+              <p style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', margin: '5px 0 0', lineHeight: '1.35' }}>
+                {result.signature_perk.description}
+              </p>
+            </div>
+          )}
+          {result.signature_hook && (
+            <div style={{ fontSize: '0.68rem', color: '#c4b5fd', marginTop: '7px', lineHeight: '1.35' }}>
+              Story Hook: {result.signature_hook}
+            </div>
+          )}
         </div>
       )}
     </div>

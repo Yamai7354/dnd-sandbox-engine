@@ -1,0 +1,34 @@
+- [ ] DM
+	- [ ] Speed up llm calls
+	- [ ] Dropdown menus are white with white text
+	- [ ] Boring and drawn out responses
+	- [ ] Needs to move the story along
+	- [ ] Decisions feel like they don't matter
+	- [ ] Feels like the DM isn't connected to any of the cards in the sidebar, changes in the sidebar had no effect on the chat
+- [ ] Character Generator
+	- [ ] Guided interview needs to be more descriptive so you know the pros and cons to each selection
+	- [ ] Character should be given something that makes them special like a skill or something to make them unique
+	- [ ] Rework this whole module to be more fun and get you pumped up
+- [ ] Factions
+	- [ ] Take out faction standing adjustment buttons
+- [ ] Active Story Arcs
+	- [ ] Remove the option to resolve them immediately
+	- [ ] Have the DM generate the active story arcs instead of generating one
+- [ ] Travel 
+	- [ ] Generate names for destinations instead of relying on the player for a destination name
+	- [ ] Make some areas inaccessible until you have progressed in the story
+	- [ ] Adjust time spent traveling to how far away the place is located
+	- [ ] Take out the location type and just use location names 
+- [ ] Regional Tracker
+	- [ ] Does nothing
+- [ ] Live Feeds
+	- [ ] Take out the advance time option since we have the rest option
+	- [ ] Put live feed in with the developer stuff and include latency charts, number of calls to the llms by ip address as a bar chart, etc.
+- [ ] Quests
+	- [ ] Take out the quest generator and leave that to an LLM
+- [ ] Active Threats
+	- [ ] You can take out the active threats card we'll build that into regional tracker when we rebuild it
+- [ ] Dice Roller
+	- [ ] Number doesn't change for skill checks
+	- [ ] The start fight button does nothing
+	- [ ] I feel like the dice roller isn't connected to the chat at all 

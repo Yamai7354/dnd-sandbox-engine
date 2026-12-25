@@ -11,8 +11,8 @@ export default function JournalPanel() {
     const fetchJournal = async () => {
       try {
         const [jRes, dRes] = await Promise.all([
-          fetch('http://127.0.0.1:8000/api/journal?limit=15'),
-          fetch('http://127.0.0.1:8000/api/journal/decisions?limit=10'),
+          fetch('/api/journal?limit=15'),
+          fetch('/api/journal/decisions?limit=10'),
         ]);
         if (jRes.ok) setEntries(await jRes.json());
         if (dRes.ok) setDecisions(await dRes.json());

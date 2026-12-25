@@ -11,9 +11,12 @@ build/
 
 # Environment & secrets
 .env
+.cloudflared/
 
 # Runtime state
+data/
 dnd_state.db
+*.db
 *.db-shm
 *.db-wal
 
@@ -21,6 +24,10 @@ dnd_state.db
 client/node_modules/
 client/dist/
 client/.vite/
+client/test-results/
+
+# Local agent memory
+.remember/
 
 # Binaries (download separately)
 cloudflared.exe

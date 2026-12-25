@@ -203,6 +203,16 @@ body {
   transform: none;
 }
 
+select,
+option {
+  background-color: #11111a;
+  color: var(--text-primary);
+}
+
+select {
+  color-scheme: dark;
+}
+
 /* Status Cards */
 .status-grid {
   display: flex;

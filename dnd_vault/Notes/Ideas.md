@@ -1,0 +1,3 @@
+Why am I in Japan?
+
+I'm in Japan because nobody want's to help me... I have always wanted to go to Japan... so, I figured, might as well check it out. My first couple weeks are a nightmare as expected from someone who had absolutely no plan.  I was lucky enough to get a cheap apartment in Shibuya for half of a year with all the money I had saved up... My next door neighbor is Jade. We talk in passing but I finally take the initiative to ask her if I can cook her dinner sometime and she say's no... everyday... for a week... then she finally agrees.

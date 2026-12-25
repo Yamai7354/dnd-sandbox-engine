@@ -1,11 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { MessageSquare, User, Backpack, Globe, BookOpen } from 'lucide-react';
 import GenreSelect from './components/GenreSelect';
 import ChatPanel from './components/ChatPanel';
-import WorldStatus from './components/WorldStatus';
+import RegionalTracker from './components/RegionalTracker';
 import DiceRoller from './components/DiceRoller';
 import DynamicMap from './components/DynamicMap';
-import CardOverlay from './components/CardOverlay';
 import NotificationToast from './components/NotificationToast';
 import InventoryPanel from './components/InventoryPanel';
 import JournalPanel from './components/JournalPanel';
@@ -17,6 +16,11 @@ import WorldBuilder from './components/WorldBuilder';
 import CampaignManager from './components/CampaignManager';
 import CharacterHUD from './components/CharacterHUD';
 import TravelPanel from './components/TravelPanel';
+import RegionalMap from './components/RegionalMap';
+import NPCPanel from './components/NPCPanel';
+import QuestPanel from './components/QuestPanel';
+import OnboardingModal from './components/OnboardingModal';
+import DevPanel from './components/DevPanel';
 
 const NAV_TABS = [
   { id: 'chat',  Icon: MessageSquare, label: 'Chat'  },
@@ -34,14 +38,28 @@ const toggleBtnStyle = (active) => ({
 });
 
 function App() {
-  const [activeCard, setActiveCard] = useState(null);
   const [showForge, setShowForge] = useState(false);
   const [showWorldBuilder, setShowWorldBuilder] = useState(false);
   const [showCampaign, setShowCampaign] = useState(false);
+  const [showNPCs, setShowNPCs] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(() => !localStorage.getItem('dnd_onboarded'));
+  const [showDev, setShowDev] = useState(false);
   const [activeTab, setActiveTab] = useState('chat');
+
+  // Secret developer panel — Ctrl+Shift+D
+  useEffect(() => {
+    const handler = (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key === 'D') {
+        e.preventDefault();
+        setShowDev(prev => !prev);
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, []);
   const [genre, setGenre] = useState(() => localStorage.getItem('dnd_genre') || '');
 
-  const handleGenreSelect = (id) => setGenre(id);
+  const handleGenreSelect = (id) => { localStorage.setItem('dnd_genre', id); setGenre(id); };
   const handleChangeWorld = () => {
     localStorage.removeItem('dnd_genre');
     setGenre('');
@@ -55,6 +73,9 @@ function App() {
     <div className="app-container">
       <NotificationToast />
       <CombatPanel />
+      {showNPCs && <NPCPanel onClose={() => setShowNPCs(false)} />}
+      {showOnboarding && <OnboardingModal onClose={() => setShowOnboarding(false)} />}
+      {showDev && <DevPanel onClose={() => setShowDev(false)} />}
 
       {/* ── Left: chat ── */}
       <div className={`col-chat${activeTab === 'chat' ? ' mob-show' : ''}`}>
@@ -88,9 +109,16 @@ function App() {
 
         {/* WORLD tab — game world info */}
         <div className={`tab-group${activeTab === 'world' ? ' tab-visible' : ''}`}>
-          <WorldStatus />
-          <DiceRoller />
+          <RegionalTracker />
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <button onClick={() => setShowNPCs(true)} style={toggleBtnStyle(false)}>
+              Talk to NPC
+            </button>
+          </div>
+          <RegionalMap />
           <TravelPanel />
+          <QuestPanel />
+          <DiceRoller />
           <StoryTracker />
         </div>
 
@@ -122,13 +150,6 @@ function App() {
         ))}
       </nav>
 
-      {activeCard && (
-        <CardOverlay
-          type={activeCard.type}
-          data={activeCard.data}
-          onClose={() => setActiveCard(null)}
-        />
-      )}
     </div>
   );
 }

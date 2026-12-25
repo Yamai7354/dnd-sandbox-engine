@@ -146,16 +146,31 @@ class MonsterGenerator(BaseGenerator):
 
             mon_id = create_entity_id(EntityType.MONSTER)
 
+            monster_type = data.get("monster_type", "Beast")
+
+            # Assign faction_id for humanoid enemies so rep consequences fire on kill
+            faction_id = ""
+            if monster_type == "Humanoid" and self.state_manager:
+                try:
+                    rows = self.state_manager._run_cypher(
+                        "MATCH (f {entity_type: 'faction'}) RETURN f.id AS id LIMIT 1"
+                    )
+                    if rows:
+                        faction_id = rows[0].get("id", "")
+                except Exception:
+                    pass
+
             monster = {
                 "id": mon_id,
                 "entity_type": EntityType.MONSTER.value,
                 "name": data.get("name", "Unknown Creature"),
-                "monster_type": data.get("monster_type", "Beast"),
+                "monster_type": monster_type,
                 "challenge_rating": data.get("challenge_rating", difficulty_tier),
                 "abilities": data.get("abilities", []),
                 "behavior_pattern": data.get("behavior_pattern", "aggressive"),
                 "loot_description": data.get("loot_description", "Nothing of value"),
                 "description": data.get("description", ""),
+                "faction_id": faction_id,
             }
 
             # --- Phase 7: Graph Persistence ---

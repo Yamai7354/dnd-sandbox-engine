@@ -41,6 +41,15 @@ _CLASS_HIT_DIE: Dict[str, int] = {
     "Sorcerer": 6, "Wizard": 6,
 }
 
+# Spellcasting class tiers
+_FULL_CASTERS = {"Wizard", "Sorcerer", "Warlock", "Bard", "Cleric", "Druid"}
+_HALF_CASTERS = {"Paladin", "Ranger"}
+_SPELL_STAT: Dict[str, str] = {
+    "Wizard": "intelligence", "Sorcerer": "charisma", "Warlock": "charisma",
+    "Bard": "charisma", "Cleric": "wisdom", "Druid": "wisdom",
+    "Paladin": "charisma", "Ranger": "wisdom",
+}
+
 # Skill → governing stat for PG-3
 _SKILL_STAT: Dict[str, str] = {
     "athletics": "strength", "acrobatics": "dexterity", "stealth": "dexterity",
@@ -112,6 +121,7 @@ class CombatEngine:
             "dex_modifier": 0,
             "xp_value": base["xp"] * (3 if boss else 1),
             "loot_description": monster.get("loot_description", ""),
+            "faction_id": monster.get("faction_id", ""),
             "status_effects": [],
         }
 
@@ -185,6 +195,10 @@ class CombatEngine:
         target_ac = target.get("ac", 10)
 
         hit_roll = _dice.roll(sides=20, modifier=attack_bonus)
+        if "dodging" in target.get("status_effects", []):
+            alt_roll = _dice.roll(sides=20, modifier=attack_bonus)
+            if alt_roll["base"] < hit_roll["base"]:
+                hit_roll = alt_roll
         is_crit = hit_roll["is_critical_success"]
         is_fumble = hit_roll["is_critical_failure"]
         hit = is_crit or (not is_fumble and hit_roll["total"] >= target_ac)
@@ -194,10 +208,13 @@ class CombatEngine:
             damage = max(1, _roll_damage(damage_sides, double_dice=is_crit))
             target["hp"] = max(0, target["hp"] - damage)
 
+        dodged = "dodging" in target.get("status_effects", []) and not hit
         if is_crit:
             prefix = "💥 CRITICAL HIT! "
         elif is_fumble:
             prefix = "💀 FUMBLE! "
+        elif dodged:
+            prefix = "🛡 Dodged! "
         elif hit:
             prefix = "🎯 Hit! "
         else:
@@ -254,7 +271,7 @@ class CombatEngine:
         """Returns 'victory', 'defeat', or None."""
         participants = combat_state["participants"]
         player = participants.get("player", {})
-        if player.get("hp", 1) <= 0:
+        if player.get("hp", 0) <= 0:
             return "defeat"
         enemies_alive = [
             p for pid, p in participants.items()
@@ -335,3 +352,49 @@ class CombatEngine:
             character["stat_modifiers"][governing_stat] = current_mod + 1
             return current_mod + 1
         return None
+
+    # ------------------------------------------------------------------
+    # Spellcasting (CB-Spell)
+    # ------------------------------------------------------------------
+
+    def get_spell_info(self, character: Dict[str, Any]) -> Dict[str, Any]:
+        char_class = character.get("character_class", "")
+        level = character.get("level", 1)
+        if char_class in _FULL_CASTERS:
+            slots_max = min(5, max(2, level // 2 + 1))
+        elif char_class in _HALF_CASTERS:
+            slots_max = max(1, level // 3 + 1) if level >= 2 else 0
+        else:
+            slots_max = 0
+
+        if "spell_slots_remaining" not in character:
+            character["spell_slots_remaining"] = slots_max
+
+        stat_key = _SPELL_STAT.get(char_class, "intelligence")
+        spell_mod = character.get("stat_modifiers", {}).get(stat_key, 0)
+        slots_left = character.get("spell_slots_remaining", slots_max)
+        return {
+            "spell_slots_max": slots_max,
+            "spell_slots_remaining": slots_left,
+            "spell_mod": spell_mod,
+            "is_caster": slots_max > 0,
+            "can_cast": slots_left > 0 and slots_max > 0,
+        }
+
+    def use_spell_slot(self, character: Dict[str, Any]) -> bool:
+        info = self.get_spell_info(character)
+        if not info["can_cast"]:
+            return False
+        character["spell_slots_remaining"] = info["spell_slots_remaining"] - 1
+        return True
+
+    def restore_spell_slots(self, character: Dict[str, Any], full: bool = True) -> None:
+        info = self.get_spell_info(character)
+        if full:
+            character["spell_slots_remaining"] = info["spell_slots_max"]
+        else:
+            restored = max(1, info["spell_slots_max"] // 2)
+            character["spell_slots_remaining"] = min(
+                info["spell_slots_max"],
+                character.get("spell_slots_remaining", 0) + restored,
+            )

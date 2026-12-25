@@ -4,7 +4,7 @@ import os
 import httpx
 from typing import List, Dict, Any, Optional
 from .llm_client import ModelRouter
-from .dm_prompts import DM_CORE_PROMPT, DM_PERSONALITY, DM_SYSTEM_HEADER, INTENT_REASONING_PROMPT, GENRE_CONTEXTS
+from .dm_prompts import DM_CORE_PROMPT, DM_PERSONALITY, DM_SYSTEM_HEADER, INTENT_REASONING_PROMPT, GENRE_CONTEXTS, GENRE_THEME_BOUNDARIES
 
 async def generate_character(vault, router, race="Human", char_class="Fighter", level=1, origin=""):
     """
@@ -54,16 +54,17 @@ class DungeonMaster:
                     f"{self.mgl_url}/retrieve",
                     params={
                         "namespace": "dnd_world_state",
+                        "project_id": "dnd_game",
                         "query_text": player_input,
-                        "limit": 5,
+                        "limit": 6,
                     },
-                    timeout=5,
+                    timeout=1.5,
                 )
                 if resp.status_code == 200:
                     data = resp.json()
                     results = data.get("results", [])
                     if results:
-                        lines = [f"- {r['memory_text']}" for r in results]
+                        lines = [f"- [{r.get('labels', ['Memory'])[0]}] {r['memory_text']}" for r in results]
                         return "Relevant Memory:\n" + "\n".join(lines)
         except Exception as e:
             print(f"MGL memory retrieval failed: {e}")
@@ -94,7 +95,9 @@ class DungeonMaster:
                       reputation_context: str = "", weapon_name: Optional[str] = None,
                       genre: str = "", session_notes: str = "",
                       foreshadowing_seeds: Optional[List] = None,
-                      world_intrusion: str = "") -> str:
+                      world_intrusion: str = "",
+                      mechanic_context: str = "",
+                      map_context: str = "") -> str:
         """Constructs the grounding context block for the LLM."""
         reasoning_text = ""
         if reasoning:
@@ -109,6 +112,17 @@ class DungeonMaster:
 
         genre_section = GENRE_CONTEXTS.get(genre, "")
         arc_section = f"\nACTIVE STORY ARCS:\n{arc_context}\n" if arc_context else ""
+
+        # SG-11: Inject genre boundary guardrail as a hard instruction block
+        boundary_section = ""
+        boundaries = GENRE_THEME_BOUNDARIES.get(genre, {})
+        if boundaries:
+            forbidden_lines = "\n".join(f"  - {f}" for f in boundaries.get("forbidden", []))
+            boundary_section = (
+                f"\nNARRATIVE GUARDRAILS — NEVER violate these for this genre:\n"
+                f"{forbidden_lines}\n"
+                f"Core rule: {boundaries.get('guardrail', '')}\n"
+            )
 
         notes_section = (
             f"\nYOUR SESSION NOTES (written by you — read before you speak):\n{session_notes}\n"
@@ -143,6 +157,11 @@ class DungeonMaster:
             except (TypeError, ValueError):
                 hp_status = "unknown condition"
             weapon_line = f"Weapon in hand: {weapon_name}" if weapon_name else "Weapon in hand: none"
+            perk = character.get("signature_perk") or {}
+            perk_line = ""
+            if isinstance(perk, dict) and perk.get("name"):
+                perk_line = f"Signature perk: {perk.get('name')} - {perk.get('description', '')}\n"
+            hook_line = f"Signature hook: {character.get('signature_hook')}\n" if character.get("signature_hook") else ""
             char_section = (
                 f"\nPLAYER CHARACTER:\n"
                 f"Name: {character.get('name', 'Unknown')} | "
@@ -151,17 +170,20 @@ class DungeonMaster:
                 f"Alignment: {character.get('alignment', '?')}\n"
                 f"Condition: {hp}/{max_hp} HP ({hp_status}) | AC {character.get('ac', 10)} | {weapon_line}\n"
                 f"Backstory: {character.get('backstory', '')[:200]}\n"
+                f"{perk_line}{hook_line}"
                 f"Ally: {character.get('ally', 'none')} | Rival: {character.get('rival', 'none')}\n"
             )
 
         npc_section = f"\nNPC HISTORY:\n{npc_context}\n" if npc_context else ""
         rep_section = f"\n{reputation_context}\n" if reputation_context else ""
+        mechanic_section = f"\n{mechanic_context}\n" if mechanic_context else ""
+        map_section = f"\n{map_context}\n" if map_context else ""
 
         return f"""\
-{genre_section}
+{genre_section}{boundary_section}
 WORLD CONTEXT:
 {world_context}
-{arc_section}{char_section}{rep_section}
+{arc_section}{char_section}{rep_section}{mechanic_section}{map_section}
 MEMORY:
 {memory_context}
 {npc_section}{notes_section}{seeds_section}{intrusion_section}{reasoning_text}
@@ -190,24 +212,34 @@ Write the Dungeon Master's response. Prose only. No mechanics. No meta-commentar
             print(f"Hidden Reasoning Failed: {e}")
             return None
 
-    async def _check_theme_alignment(self, response: str, arc_context: str) -> None:
+    async def _check_theme_alignment(self, response: str, arc_context: str, genre: str = "") -> None:
         """
-        SG-10: Theme Enforcement System.
-        Runs a fast Mistral check to flag if the DM response drifts from active arc themes.
-        Non-blocking — logs the result but never suppresses the response.
+        SG-10/SG-11: Theme Enforcement System.
+        SG-10 — checks arc alignment. SG-11 — checks genre boundary violations.
+        Non-blocking — logs violations but never suppresses the response.
         """
-        if not arc_context or "No active story arcs" in arc_context:
+        has_arc = arc_context and "No active story arcs" not in arc_context
+        boundaries = GENRE_THEME_BOUNDARIES.get(genre, {})
+
+        if not has_arc and not boundaries:
             return
 
+        arc_block = f"Active Story Arc:\n{arc_context}" if has_arc else "No active story arc."
+        boundary_block = ""
+        if boundaries:
+            forbidden_list = "\n".join(f"- {f}" for f in boundaries.get("forbidden", []))
+            boundary_block = f"\nGenre Guardrail: {boundaries.get('guardrail', '')}\nForbidden narrative directions:\n{forbidden_list}"
+
         prompt = f"""
-Active Story Arc Context:
-{arc_context}
+{arc_block}
+{boundary_block}
 
 DM Response to Check:
-{response[:500]}
+{response[:600]}
 
-Does this DM response align with the active story arc's theme and tone?
-Reply ONLY with valid JSON: {{"aligned": true/false, "reason": "one sentence"}}
+Does this response (a) align with the active arc's theme, and (b) avoid the forbidden narrative directions?
+Reply ONLY with valid JSON:
+{{"arc_aligned": true/false, "boundary_violated": true/false, "reason": "one sentence"}}
 """
         try:
             raw = await self.llm.generate_text(
@@ -217,8 +249,10 @@ Reply ONLY with valid JSON: {{"aligned": true/false, "reason": "one sentence"}}
             )
             clean = raw.strip().replace("```json", "").replace("```", "")
             result = json.loads(clean)
-            if not result.get("aligned", True):
-                print(f"[SG-10 Theme Drift Detected] {result.get('reason', '')}")
+            if not result.get("arc_aligned", True):
+                print(f"[SG-10 Arc Drift] {result.get('reason', '')}")
+            if result.get("boundary_violated", False):
+                print(f"[SG-11 Boundary Violation] {result.get('reason', '')}")
         except Exception:
             pass  # Non-blocking — enforcement check failures are silent
 
@@ -227,11 +261,12 @@ Reply ONLY with valid JSON: {{"aligned": true/false, "reason": "one sentence"}}
                                   character: Optional[Dict], npc_context: str, reputation_context: str,
                                   weapon_name: Optional[str], genre: str = "",
                                   session_notes: str = "", foreshadowing_seeds: Optional[List] = None,
-                                  world_intrusion: str = "") -> str:
+                                  world_intrusion: str = "", mechanic_context: str = "",
+                                  map_context: str = "") -> str:
         context_block = self.build_context(
             world_context, memory_context, history_string, player_input,
             reasoning_dict, arc_context, character, npc_context, reputation_context, weapon_name, genre,
-            session_notes, foreshadowing_seeds, world_intrusion,
+            session_notes, foreshadowing_seeds, world_intrusion, mechanic_context, map_context,
         )
         return f"{DM_CORE_PROMPT}\n\n{DM_PERSONALITY}\n\n{context_block}"
 
@@ -250,6 +285,8 @@ Reply ONLY with valid JSON: {{"aligned": true/false, "reason": "one sentence"}}
         session_notes: str = "",
         foreshadowing_seeds: Optional[List] = None,
         world_intrusion: str = "",
+        mechanic_context: str = "",
+        map_context: str = "",
     ) -> str:
         """Non-streaming pipeline — returns full response string."""
         world_context = self.vault.load_world_context(location_focus)
@@ -265,15 +302,14 @@ Reply ONLY with valid JSON: {{"aligned": true/false, "reason": "one sentence"}}
         synthesis_prompt = self._build_synthesis_prompt(
             world_context, memory_context, history_string, player_input,
             reasoning_dict, arc_context, character, npc_context, reputation_context, weapon_name, genre,
-            session_notes, foreshadowing_seeds, world_intrusion,
+            session_notes, foreshadowing_seeds, world_intrusion, mechanic_context, map_context,
         )
 
         response = await self.llm.generate_text(
             synthesis_prompt, task_type="story", system_prompt=DM_SYSTEM_HEADER
         )
 
-        if arc_context:
-            asyncio.create_task(self._check_theme_alignment(response, arc_context))
+        asyncio.create_task(self._check_theme_alignment(response, arc_context, genre))
 
         return response
 
@@ -292,6 +328,8 @@ Reply ONLY with valid JSON: {{"aligned": true/false, "reason": "one sentence"}}
         session_notes: str = "",
         foreshadowing_seeds: Optional[List] = None,
         world_intrusion: str = "",
+        mechanic_context: str = "",
+        map_context: str = "",
     ):
         """Streaming pipeline — yields text tokens as they arrive from the LLM."""
         world_context = self.vault.load_world_context(location_focus)
@@ -307,7 +345,7 @@ Reply ONLY with valid JSON: {{"aligned": true/false, "reason": "one sentence"}}
         synthesis_prompt = self._build_synthesis_prompt(
             world_context, memory_context, history_string, player_input,
             reasoning_dict, arc_context, character, npc_context, reputation_context, weapon_name, genre,
-            session_notes, foreshadowing_seeds, world_intrusion,
+            session_notes, foreshadowing_seeds, world_intrusion, mechanic_context, map_context,
         )
 
         async for token in self.llm.generate_text_stream(

@@ -1,11 +1,15 @@
 import asyncio
 import os
 import uvicorn
+from pathlib import Path
 from dotenv import load_dotenv
+
+# Load .env BEFORE importing routes — routes.py instantiates ModelRouter and
+# neo_driver at module level, so env vars must be set first.
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
 from api.routes import app as fastapi_app
 from bot.bot import bot, start_bot
-
-load_dotenv()
 
 async def start_api_server():
     config = uvicorn.Config(fastapi_app, host="0.0.0.0", port=8000, log_level="info")

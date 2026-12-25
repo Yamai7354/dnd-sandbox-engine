@@ -27,9 +27,10 @@ async def create_npc_namespace(npc_id: str, mgl_url: str) -> bool:
 
 
 async def ingest_npc_exchange(npc_id: str, user_text: str, dm_text: str, mgl_url: str) -> None:
-    """NM-2: Ingest a player↔DM exchange into the NPC's namespace (fire-and-forget)."""
+    """NM-2: Ingest a player↔NPC exchange into the NPC's namespace (fire-and-forget)."""
     namespace = f"npc_{npc_id}"
     episode_id = str(uuid.uuid4())
+    summary = (dm_text[:180].rsplit(" ", 1)[0] + "…") if len(dm_text) > 180 else dm_text
     async with httpx.AsyncClient() as client:
         try:
             await client.post(
@@ -39,6 +40,7 @@ async def ingest_npc_exchange(npc_id: str, user_text: str, dm_text: str, mgl_url
                     "project_id": _PROJECT,
                     "session_id": _SESSION,
                     "episode_id": episode_id,
+                    "summary": summary,
                     "messages": [
                         {"role": "user", "content": user_text},
                         {"role": "assistant", "content": dm_text},
@@ -47,13 +49,20 @@ async def ingest_npc_exchange(npc_id: str, user_text: str, dm_text: str, mgl_url
                 },
                 timeout=10,
             )
+        except Exception as e:
+            print(f"NPC MGL ingest failed (non-critical): {e}")
+            return
+        try:
+            # reflect_first=False for NPC exchanges — they're high-frequency and lower stakes.
+            # Promotion still runs to extract facts. Enable reflection here if richer NPC
+            # memory is needed, but expect ~30s added latency per NPC mentioned.
             await client.post(
                 f"{mgl_url}/pipeline/episode",
                 json={"namespace": namespace, "project_id": _PROJECT, "episode_id": episode_id, "reflect_first": False},
-                timeout=30,
+                timeout=45,
             )
         except Exception as e:
-            print(f"NPC MGL ingest failed (non-critical): {e}")
+            print(f"NPC MGL pipeline failed (non-critical, episode stored): {e}")
 
 
 async def retrieve_npc_memory(npc_id: str, query_text: str, mgl_url: str, limit: int = 3) -> List[str]:
@@ -62,7 +71,12 @@ async def retrieve_npc_memory(npc_id: str, query_text: str, mgl_url: str, limit:
         try:
             resp = await client.get(
                 f"{mgl_url}/retrieve",
-                params={"namespace": f"npc_{npc_id}", "query_text": query_text, "limit": limit},
+                params={
+                    "namespace": f"npc_{npc_id}",
+                    "project_id": _PROJECT,  # scope to dnd_game — matches how exchanges are stored
+                    "query_text": query_text,
+                    "limit": limit,
+                },
                 timeout=5,
             )
             if resp.status_code == 200:

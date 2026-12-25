@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Globe, Sparkles, Loader2, CheckCircle2 } from 'lucide-react';
 
-const API = 'http://localhost:8000';
+const API = '';
 
 const TONES = ['heroic', 'dark', 'political', 'arcane', 'survival'];
 

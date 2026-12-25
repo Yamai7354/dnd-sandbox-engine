@@ -33,6 +33,11 @@ class CharacterGenerator(BaseGenerator):
         - "traits": list of 2 personality traits
         - "bonds": list of 1-2 bonds (what they care about)
         - "flaws": list of 1 flaw
+        - "starting_equipment": list of 2-3 distinctive item names
+        - "signature_perk": object with "name", "description", and "story_trigger"; make it a distinctive level-1 narrative perk
+        - "signature_hook": one punchy sentence explaining how the DM should pressure or spotlight that perk in play
+        - "ally": short string for someone they care about
+        - "rival": short string for unfinished business
         - "stats": object with keys "strength", "dexterity", "constitution", "intelligence", "wisdom", "charisma"
             Each stat should be a semantic tag: "Very Low", "Low", "Average", "High", "Very High", "Exceptional"
         - "hp": semantic tag for health pool ("Low", "Average", "High", "Very High")
@@ -62,13 +67,22 @@ class CharacterGenerator(BaseGenerator):
                 "traits": data.get("traits", []),
                 "bonds": data.get("bonds", []),
                 "flaws": data.get("flaws", []),
+                "starting_equipment": data.get("starting_equipment", []),
+                "signature_perk": data.get("signature_perk") or self._fallback_signature_perk(character_class, origin_context),
+                "signature_hook": data.get("signature_hook", ""),
+                "ally": data.get("ally", ""),
+                "rival": data.get("rival", ""),
                 "stats": data.get("stats", {}),
                 "hp": data.get("hp", "Average"),
                 "ac": data.get("ac", "Low Defense"),
                 "faction_id": faction_id,
                 "settlement_id": settlement_id,
                 "description": data.get("backstory", ""),
+                "status_effects": [],
+                "xp": 0,
             }
+            if not character["signature_hook"]:
+                character["signature_hook"] = character["signature_perk"].get("story_trigger", "")
 
             # Save to Obsidian vault
             safe_name = character["name"].replace(" ", "_").replace("'", "")
@@ -91,6 +105,24 @@ class CharacterGenerator(BaseGenerator):
         except Exception as e:
             print(f"CharacterGenerator error: {e}")
             return None
+
+    def _fallback_signature_perk(self, character_class: str, origin_context: str = "") -> dict:
+        class_hooks = {
+            "Fighter": ("Opening Stance", "Once per scene, name the fighting lesson this moment recalls to spot the cleanest way into danger."),
+            "Wizard": ("Marginalia That Moves", "Your notes occasionally rearrange into a clue about magic, history, or a hidden pattern nearby."),
+            "Rogue": ("Trouble's Favorite Key", "When a lock, lie, or escape route matters, you can identify the riskiest shortcut first."),
+            "Cleric": ("Answered Under Breath", "A quiet prayer can reveal who is hurting most in a tense room."),
+            "Paladin": ("Oath on the Air", "When you state a promise aloud, honest witnesses can feel whether you mean it."),
+            "Ranger": ("Known by the Trail", "Tracks, weather, and local rumors point you toward the person or creature most out of place."),
+            "Bard": ("Room-Turning Line", "Once per scene, a perfectly timed phrase can shift an audience from hostile to curious."),
+            "Druid": ("Wild Omen", "Small natural signs warn you when a place has been poisoned, cursed, or spiritually disturbed."),
+        }
+        name, description = class_hooks.get(character_class, (
+            "Legend in the Making",
+            "Once per session, your reputation creates a useful complication before you enter the room.",
+        ))
+        context = origin_context or "their first unresolved promise"
+        return {"name": name, "description": description, "story_trigger": f"Pressure this through {context}."}
 
     def _to_markdown(self, char: dict) -> str:
         stats = char.get("stats", {})
@@ -116,6 +148,10 @@ alignment: {char['alignment']}
 
 ## Backstory
 {char.get('backstory', '')}
+
+## Signature
+**Perk:** {char.get('signature_perk', {}).get('name', '')} — {char.get('signature_perk', {}).get('description', '')}
+**Hook:** {char.get('signature_hook', '')}
 
 ## Personality
 **Traits:** {', '.join(char.get('traits', []))}
