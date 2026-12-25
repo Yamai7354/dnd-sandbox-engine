@@ -343,24 +343,21 @@ class CampaignMemoryHub:
             return None
 
     def _build_persistent_kernel(self) -> KnowledgeGraphKernel:
-        try:
-            return KnowledgeGraphKernel(
-                db_path=str(self.kgk_db_path),
-                embedding_store=self._qdrant_store,
-            )
-        except TypeError:
-            # Older KGK constructors take storage/event_log kwargs or bare in-memory init.
-            try:
-                from storage.sqlite.store import SQLiteEventStore
+        import sqlite3
+        from embeddings import InMemoryEmbeddingStore
+        from storage.sqlite.event_store import SqliteEventStore
+        from storage.sqlite.graph_store import SqliteGraphStore
 
-                event_store = SQLiteEventStore(str(self.kgk_db_path))
-                return KnowledgeGraphKernel(
-                    event_store=event_store,
-                    embedding_store=self._qdrant_store,
-                )
-            except Exception as exc:
-                print(f"[KGK] Persistent kernel init fell back to in-memory ({exc}).")
-                return KnowledgeGraphKernel()
+        conn = sqlite3.connect(str(self.kgk_db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        event_store = SqliteEventStore(connection=conn)
+        graph_store = SqliteGraphStore(connection=conn)
+        emb_store = self._qdrant_store if self._qdrant_store is not None else InMemoryEmbeddingStore()
+        return KnowledgeGraphKernel(
+            events=event_store,
+            store=graph_store,
+            embeddings=emb_store,
+        )
 
     def issue_campaign(self, world_id: str = "default") -> CampaignMemoryScope:
         """Register ``dnd:world:*`` and ``dnd:campaign:*`` namespaces and return scoped handles."""
