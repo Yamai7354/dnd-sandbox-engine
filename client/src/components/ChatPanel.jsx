@@ -29,6 +29,7 @@ export default function ChatPanel() {
   const [hp, setHp] = useState(20);
   const [maxHp, setMaxHp] = useState(20);
   const [playerDead, setPlayerDead] = useState(false);
+  const [pendingRoll, setPendingRoll] = useState(null);
   const [suggestions, setSuggestions] = useState([]);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
@@ -39,22 +40,33 @@ export default function ChatPanel() {
     }
   }, [messages, loading]);
 
-  const handleSend = async (overrideText) => {
+  const handleSend = async (overrideText, opts = {}) => {
     const text = overrideText ?? input;
-    if (!text.trim() || loading) return;
+    if (!text.trim() || (loading && !opts.force)) return;
 
     const userMsg = text.trim();
-    setMessages(prev => [...prev, { role: 'user', content: userMsg }]);
+    if (!opts.skipUserBubble) {
+      setMessages(prev => [...prev, { role: 'user', content: userMsg }]);
+    }
     setInput('');
     setSuggestions([]);
+    setPendingRoll(null);
     setLoading(true);
 
     try {
       const playerId = localStorage.getItem('dnd_player_id') || 'player_1';
+      const payload = {
+        message: userMsg,
+        player_id: playerId,
+        ...(opts.rollCheck ? { roll_check: true } : {}),
+        ...(opts.rollResult ? { roll_result: opts.rollResult } : {}),
+        ...(opts.dc != null ? { dc: opts.dc } : {}),
+        ...(opts.advantage ? { advantage: opts.advantage } : {}),
+      };
       const res = await fetch(`${API}/api/v2/dm/turn/stream`, {
         method: 'POST',
         headers: apiHeaders(),
-        body: JSON.stringify({ message: userMsg, player_id: playerId }),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok || !res.body) throw new Error('Stream unavailable');
@@ -79,6 +91,11 @@ export default function ChatPanel() {
           let data;
           try { data = JSON.parse(line.slice(6)); } catch { continue; }
 
+          if (data.type === 'roll_required') {
+            setPendingRoll(data);
+            setLoading(false);
+            return;
+          }
           if (data.type === 'meta') {
             if (data.roll) metaRoll = data.roll.summary;
             if (typeof data.hp === 'number') setHp(data.hp);
@@ -148,6 +165,36 @@ export default function ChatPanel() {
         { role: 'dm', content: 'The connection was lost. Make sure the backend is running and try again.' },
       ]);
     } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRollPending = async () => {
+    if (!pendingRoll || loading) return;
+    setLoading(true);
+    try {
+      const rRes = await fetch(`${API}/api/v2/roll`, {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          label: pendingRoll.label || 'Check',
+          modifier: pendingRoll.modifier || 0,
+          dc: pendingRoll.dc ?? null,
+          advantage: pendingRoll.advantage || null,
+        }),
+      });
+      if (!rRes.ok) throw new Error('Roll failed');
+      const rollResult = await rRes.json();
+      await handleSend(pendingRoll.message, {
+        force: true,
+        skipUserBubble: true,
+        rollCheck: true,
+        rollResult,
+        dc: pendingRoll.dc,
+        advantage: pendingRoll.advantage,
+      });
+    } catch {
+      setMessages(prev => [...prev, { role: 'dm', content: 'Could not roll the dice. Try again.' }]);
       setLoading(false);
     }
   };
@@ -254,7 +301,22 @@ export default function ChatPanel() {
         )}
       </div>
 
-      {suggestions.length > 0 && !loading && (
+      {pendingRoll && !loading && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '8px 12px', marginTop: '8px', borderRadius: '10px', border: '1px solid rgba(139,92,246,0.45)', background: 'rgba(139,92,246,0.14)' }}>
+          <span style={{ fontSize: '0.8rem', color: 'var(--text-primary)' }}>
+            🎲 <strong>{pendingRoll.label}</strong>{pendingRoll.dc != null ? ` (DC ${pendingRoll.dc})` : ''}{pendingRoll.advantage ? ` · ${pendingRoll.advantage}` : ''}
+          </span>
+          <button
+            type="button"
+            onClick={handleRollPending}
+            style={{ padding: '6px 12px', borderRadius: '8px', border: 'none', background: 'var(--accent-purple)', color: '#fff', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}
+          >
+            Roll Dice
+          </button>
+        </div>
+      )}
+
+      {suggestions.length > 0 && !loading && !pendingRoll && (
         <div className="suggestion-chips">
           {suggestions.map((s, i) => (
             <button

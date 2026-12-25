@@ -88,9 +88,11 @@ class StreamTurnBody(BaseModel):
     message: str
     player_id: str = "player_1"
     roll_check: bool = False
+    auto_roll: bool = False
     modifier: int = 0
     dc: int | None = None
     advantage: str | None = None
+    roll_result: dict[str, Any] | None = None
     memory_snippets: list[str] = []
 
 
@@ -375,7 +377,18 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 else assessment.get("advantage")
             )
             dc = body.dc if body.dc is not None else ruleset.difficulty_bands.get(assessment["difficulty"])
-            roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=dc, advantage=adv)
+
+            # Pause and ask the player to roll instead of rolling automatically!
+            if not body.roll_check and body.roll_result is None and not body.auto_roll:
+                async def _roll_prompt_sse():
+                    yield f"data: {json.dumps({'type': 'roll_required', 'intent': intent, 'label': f'{intent.title()} Check', 'dc': dc, 'difficulty': assessment['difficulty'], 'advantage': adv, 'modifier': body.modifier, 'message': body.message})}\n\n"
+                return StreamingResponse(_roll_prompt_sse(), media_type="text/event-stream")
+
+            if body.roll_result is not None:
+                from core.ruleset import RollOutcome
+                roll_outcome = RollOutcome.model_validate(body.roll_result)
+            else:
+                roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=dc, advantage=adv)
             if (
                 ruleset.stakes != "plot_armor"
                 and roll_outcome.outcome in ("failure", "critical_failure")
