@@ -141,7 +141,10 @@ class CampaignMemoryScope:
     ) -> None:
         """Persist a compact turn event into the campaign's KGK namespace & NetworkX graph."""
         try:
-            from models.statement import Provenance, StatementCreate
+            from models.entity import EntityCreate
+            from models.relation import RelationCreate
+            from models.statement import StatementCreate
+            from provenance.models import ProvenanceRecord
 
             summary = " ".join((dm_reply or "").split())[:260]
             action = " ".join((player_input or "").split())[:140]
@@ -149,11 +152,23 @@ class CampaignMemoryScope:
                 return
             self.campaign_scope.ingest(
                 StatementCreate(
-                    subject=f"player:{_slug(player_id)}",
-                    relation=f"acted_{_slug(intent)}",
-                    object=f"event:{summary[:80] or action[:80]}",
+                    subject=EntityCreate(
+                        label=f"player:{_slug(player_id)}",
+                        type="Player",
+                        namespace=self.campaign_ns,
+                    ),
+                    relation=RelationCreate(
+                        label=f"acted_{_slug(intent)}",
+                        type="TurnEvent",
+                        namespace=self.campaign_ns,
+                    ),
+                    object=EntityCreate(
+                        label=(summary[:80] or action[:80]),
+                        type="Event",
+                        namespace=self.campaign_ns,
+                    ),
                     namespace=self.campaign_ns,
-                    provenance=Provenance(source="dnd_dm_v2"),
+                    provenance=ProvenanceRecord(source="narrator", extractor="dnd_dm_v2"),
                     properties={
                         "player_input": action,
                         "dm_summary": summary,
