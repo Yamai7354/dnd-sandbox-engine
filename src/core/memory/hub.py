@@ -103,6 +103,7 @@ class CampaignMemoryScope:
     world_scope: Any
     graph_path: Path
     _kernel: KnowledgeGraphKernel
+    _qdrant_store: Any = None
 
     def npc_scope(self, npc_id: str, *, actor: str = REGISTRATION_ACTOR) -> Any:
         """Register (if needed) and return a scoped handle for an NPC inside this campaign."""
@@ -126,6 +127,58 @@ class CampaignMemoryScope:
 
     def build_networkx_graph(self) -> nx.MultiDiGraph:
         return _project_kernel_to_networkx(self._kernel, self.visible_namespaces())
+
+    def upsert_vector(
+        self,
+        *,
+        entity_id: str,
+        vector: list[float],
+        text: str,
+        model: str = "google/embeddinggemma-2",
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Upsert a turn/lore vector into the isolated ``dnd_*`` Qdrant collection."""
+        if self._qdrant_store is None or not vector:
+            return False
+        try:
+            from embeddings.store import EmbeddingRecord
+
+            record = EmbeddingRecord(
+                entity_id=entity_id,
+                vector=vector,
+                model=model,
+                namespace=self.campaign_ns,
+                kind="turn_memory",
+                source="dnd_dm_v2",
+                payload={"text": text, **(metadata or {})},
+            )
+            self._qdrant_store.upsert(record)
+            return True
+        except Exception as exc:
+            print(f"[Qdrant] upsert skipped ({exc})")
+            return False
+
+    def search_semantic(self, query_vector: list[float], *, top_k: int = 8) -> list[str]:
+        """Semantic search strictly scoped to this campaign's ``dnd:*`` namespaces."""
+        if self._qdrant_store is None or not query_vector:
+            return []
+        try:
+            hits = self._qdrant_store.search(
+                query_vector,
+                namespaces=self.visible_namespaces(),
+                top_k=top_k,
+            )
+            snippets: list[str] = []
+            for hit in hits:
+                rec = getattr(hit, "record", hit)
+                payload = getattr(rec, "payload", None) or {}
+                txt = str(payload.get("text", "")).strip()
+                if txt:
+                    snippets.append(txt)
+            return snippets
+        except Exception as exc:
+            print(f"[Qdrant] search skipped ({exc})")
+            return []
 
     def save_networkx_graph(self) -> Path:
         return export_networkx_graph(self.build_networkx_graph(), self.graph_path)
@@ -302,6 +355,7 @@ class CampaignMemoryHub:
             world_scope=self._kernel.scope(world_ns, actor=self.actor),
             graph_path=self.graph_path,
             _kernel=self._kernel,
+            _qdrant_store=self._qdrant_store,
         )
 
     def close(self) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
@@ -237,11 +238,18 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
     async def dm_turn_stream(body: StreamTurnBody, request: Request):
         _check_invite_token(request)
         ruleset = _get_ruleset()
-        intent = await pipeline.classify_intent(body.message)
+        assessment = await pipeline.assess_turn(body.message)
+        intent = assessment["intent"]
+        scene_mood = assessment["scene_mood"]
+        should_roll = (
+            ruleset.core_roll != "diceless"
+            and (body.roll_check or assessment["needs_roll"])
+        )
         roll_outcome = None
-        if body.roll_check:
+        if should_roll:
             adv = body.advantage if body.advantage in ("advantage", "disadvantage") else None
-            roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=body.dc, advantage=adv)
+            dc = body.dc if body.dc is not None else ruleset.difficulty_bands.get(assessment["difficulty"])
+            roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=dc, advantage=adv)
             record_mechanic_event(db, "dice_roll", f"{intent.title()} Check", roll_outcome.summary, roll_outcome.model_dump())
 
         push_undo_snapshot(
@@ -249,8 +257,17 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             f"Turn: {body.message[:40]}",
             {"clocks": [c.model_dump() for c in load_clocks(db)]},
         )
-        kgk_snippets = campaign_scope.recall_recent(limit=12)
-        combined_snippets = list(body.memory_snippets) + [s for s in kgk_snippets if s not in body.memory_snippets]
+        query_vecs = await pipeline.embed.embed([body.message])
+        semantic_snippets = (
+            campaign_scope.search_semantic(query_vecs[0], top_k=8)
+            if query_vecs and query_vecs[0]
+            else []
+        )
+        kgk_snippets = campaign_scope.recall_recent(limit=8)
+        combined_snippets: list[str] = []
+        for s in list(body.memory_snippets) + semantic_snippets + kgk_snippets:
+            if s and s not in combined_snippets:
+                combined_snippets.append(s)
         recalled = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
         recent = get_recent_history(db, limit=10)
         history_text = "\n".join(f"{m.role}: {m.content}" for m in recent)
@@ -258,7 +275,12 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         _, current_loc = _load_player()
 
         async def _sse():
-            meta = {"type": "meta", "intent": intent, "roll": roll_outcome.model_dump() if roll_outcome else None}
+            meta = {
+                "type": "meta",
+                "intent": intent,
+                "scene_mood": scene_mood,
+                "roll": roll_outcome.model_dump() if roll_outcome else None,
+            }
             yield f"data: {json.dumps(meta)}\n\n"
             collected: list[str] = []
             try:
@@ -287,6 +309,16 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 intent=intent,
                 location=current_loc,
             )
+            turn_text = f"[{current_loc}] {body.message} -> {full_reply[:240]}"
+            turn_vecs = await pipeline.embed.embed([turn_text])
+            if turn_vecs and turn_vecs[0]:
+                campaign_scope.upsert_vector(
+                    entity_id=f"turn:{uuid.uuid4().hex}",
+                    vector=turn_vecs[0],
+                    text=turn_text,
+                    model=pipeline.embed.model,
+                    metadata={"intent": intent, "location": current_loc, "player_id": body.player_id},
+                )
             chips = await pipeline.suggest_actions(full_reply, ruleset)
             yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips})}\n\n"
 

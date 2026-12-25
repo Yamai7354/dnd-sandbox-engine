@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -25,6 +26,8 @@ INTENT_OPTIONS = [
     "rule_change",
     "ooc",
 ]
+DIFFICULTY_OPTIONS = ["easy", "medium", "hard", "deadly"]
+MOOD_OPTIONS = ["tense", "warm", "eerie", "urgent", "hushed", "combat"]
 
 
 def _parse_json_object(raw: str) -> dict[str, Any]:
@@ -100,6 +103,56 @@ class DMPipelineV2:
             if isinstance(choice, str) and choice in INTENT_OPTIONS:
                 return choice
         return "roleplay"
+
+    async def assess_turn(self, player_input: str) -> dict[str, Any]:
+        """Run parallel local Decision gates (:8090) with zero extra cloud LLM tokens."""
+        intent_task = self.classify_intent(player_input)
+        roll_task = self.decision.decide(
+            f"Does this tabletop RPG action have uncertain risk requiring a dice roll?\nPlayer: {player_input}",
+            kind="noul",
+        )
+        diff_task = self.decision.decide(
+            f"How difficult is this tabletop RPG action?\nPlayer: {player_input}",
+            kind="choice",
+            options=DIFFICULTY_OPTIONS,
+        )
+        mood_task = self.decision.decide(
+            f"What emotional delivery tone best fits the response to this action?\nPlayer: {player_input}",
+            kind="choice",
+            options=MOOD_OPTIONS,
+        )
+        intent, roll_res, diff_res, mood_res = await asyncio.gather(
+            intent_task, roll_task, diff_task, mood_task
+        )
+
+        needs_roll = False
+        if isinstance(roll_res, dict):
+            raw_yes = roll_res.get("answer")
+            if isinstance(raw_yes, bool):
+                needs_roll = raw_yes
+            elif isinstance(raw_yes, str):
+                needs_roll = raw_yes.strip().lower() in ("yes", "true", "1")
+            elif isinstance(roll_res.get("score"), (int, float)):
+                needs_roll = float(roll_res["score"]) >= 0.65
+
+        difficulty = "medium"
+        if isinstance(diff_res, dict):
+            d_choice = diff_res.get("choice") or diff_res.get("answer") or diff_res.get("value")
+            if isinstance(d_choice, str) and d_choice in DIFFICULTY_OPTIONS:
+                difficulty = d_choice
+
+        scene_mood = ""
+        if isinstance(mood_res, dict):
+            m_choice = mood_res.get("choice") or mood_res.get("answer") or mood_res.get("value")
+            if isinstance(m_choice, str) and m_choice in MOOD_OPTIONS:
+                scene_mood = m_choice
+
+        return {
+            "intent": intent,
+            "needs_roll": needs_roll,
+            "difficulty": difficulty,
+            "scene_mood": scene_mood,
+        }
 
     async def rerank_context(self, query: str, snippets: list[str], *, top_n: int = 6) -> list[str]:
         """Keep the most relevant memory/lore snippets via ``bge-reranker-v2-m3``."""
