@@ -34,8 +34,11 @@ class DecisionClient:
         model: str | None = None,
         timeout: float = 10.0,
     ) -> None:
-        self.base_url = (base_url or os.getenv("DECISION_URL", "http://127.0.0.1:8090")).rstrip("/")
-        self.model = model or os.getenv("DECISION_MODEL", "d3-flash-Artemis")
+        raw_url = (base_url or os.getenv("DECISION_URL") or "http://127.0.0.1:8090").rstrip("/")
+        if raw_url.endswith("/v1"):
+            raw_url = raw_url[:-3]
+        self.base_url = raw_url
+        self.model = model or os.getenv("DECISION_MODEL") or os.getenv("DECIDE_MODEL") or "d3-flash-Artemis"
         self.timeout = timeout
 
     async def decide(
@@ -81,7 +84,12 @@ class EmbeddingClient:
         model: str | None = None,
         timeout: float = 15.0,
     ) -> None:
-        self.base_url = (base_url or os.getenv("EMBED_URL", "http://127.0.0.1:8801/v1")).rstrip("/")
+        self.base_url = (
+            base_url
+            or os.getenv("EMBED_URL")
+            or os.getenv("EMBED_BASE_URL")
+            or "http://127.0.0.1:8801/v1"
+        ).rstrip("/")
         self.model = model or os.getenv("EMBED_MODEL", "google/embeddinggemma-2")
         self.timeout = timeout
 
