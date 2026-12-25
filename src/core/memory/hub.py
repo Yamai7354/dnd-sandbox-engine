@@ -62,13 +62,13 @@ def _project_kernel_to_networkx(kernel: KnowledgeGraphKernel, namespaces: list[s
         attrs = entity.model_dump(mode="json") if hasattr(entity, "model_dump") else dict(entity.__dict__)
         g.add_node(entity.id, **attrs)
 
-    all_rels = getattr(kernel.store, "all_relations", None)
-    if callable(all_rels):
-        for rel in all_rels():
-            if ns_set and getattr(rel, "namespace", None) not in ns_set:
+    all_stmts = getattr(kernel.store, "all_statements", None)
+    if callable(all_stmts):
+        for stmt in all_stmts():
+            if ns_set and getattr(stmt, "namespace", None) not in ns_set:
                 continue
-            attrs = rel.model_dump(mode="json") if hasattr(rel, "model_dump") else dict(rel.__dict__)
-            g.add_edge(rel.source_id, rel.target_id, key=rel.id, **attrs)
+            attrs = stmt.model_dump(mode="json") if hasattr(stmt, "model_dump") else dict(stmt.__dict__)
+            g.add_edge(stmt.subject_id, stmt.object_id, key=stmt.id, **attrs)
 
     return g
 
