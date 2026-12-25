@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import uuid
 from typing import Any
 
@@ -37,6 +38,7 @@ from core.game_persistence import (
     load_character,
     load_mechanic_events,
     record_mechanic_event,
+    save_character,
 )
 from core.ruleset import (
     PRESET_RULESETS,
@@ -273,11 +275,45 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             ruleset.core_roll != "diceless"
             and (body.roll_check or (rules_fit and assessment["needs_roll"]))
         )
+        def _ensure_vitals(*, reset: bool = False) -> dict[str, Any]:
+            char = load_character(db) or {"name": "Adventurer", "level": 1, "ac": 12}
+            max_hp = int(char.get("max_hp") or 20)
+            if reset or char.get("hp") is None:
+                char["max_hp"] = max_hp
+                char["hp"] = max_hp
+                char["dead"] = False
+                save_character(db, char)
+            return char
+
+        vitals = _ensure_vitals()
+        if vitals.get("dead") and ruleset.stakes != "plot_armor":
+            raise HTTPException(status_code=409, detail="Character is dead. Click Start Story to begin a new run.")
+
         roll_outcome = None
+        damage_taken = 0
+        player_dead = False
         if should_roll:
             adv = body.advantage if body.advantage in ("advantage", "disadvantage") else None
             dc = body.dc if body.dc is not None else ruleset.difficulty_bands.get(assessment["difficulty"])
             roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=dc, advantage=adv)
+            if (
+                ruleset.stakes != "plot_armor"
+                and roll_outcome.outcome in ("failure", "critical_failure")
+                and (intent in ("combat", "cast", "travel") or assessment["difficulty"] in ("hard", "deadly"))
+            ):
+                dice_count = 2 if roll_outcome.outcome == "critical_failure" else 1
+                damage_taken = sum(random.randint(1, 6) for _ in range(dice_count))
+                new_hp = max(0, int(vitals.get("hp", 20)) - damage_taken)
+                vitals["hp"] = new_hp
+                vitals["dead"] = new_hp <= 0
+                player_dead = vitals["dead"]
+                save_character(db, vitals)
+                dmg_note = (
+                    f" — TOOK {damage_taken} DAMAGE (HP {new_hp}/{vitals['max_hp']})"
+                    + (" — PLAYER DIED! Narrate defeat honestly." if player_dead else "")
+                )
+                roll_outcome = roll_outcome.model_copy(update={"summary": roll_outcome.summary + dmg_note})
+                record_mechanic_event(db, "damage", f"Took {damage_taken} damage", dmg_note, {"hp": new_hp, "max_hp": vitals["max_hp"]})
             record_mechanic_event(db, "dice_roll", f"{intent.title()} Check", roll_outcome.summary, roll_outcome.model_dump())
 
         push_undo_snapshot(
@@ -308,6 +344,20 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         _, current_loc = _load_player()
         director_notes = load_director_notes(db)
         director_text = format_director_notes_for_prompt(director_notes)
+        # Mandatory catastrophe directive for any completed clock!
+        triggered_clocks = [c for c in load_clocks(db) if c.completed]
+        if triggered_clocks:
+            cat_lines = "\n".join(
+                f"- {c.label}: {c.consequence or 'The threat strikes immediately and irreversibly!'}"
+                for c in triggered_clocks[:3]
+            )
+            director_text = (
+                "### MANDATORY CATASTROPHE — RESOLVE RIGHT NOW (IRREVERSIBLE)\n"
+                "These clocks just FILLED. They happen ON SCREEN this turn with real lasting loss:\n"
+                + cat_lines
+                + "\n\n"
+                + director_text
+            ).strip()
         if not rules_fit and not body.roll_check:
             director_text = (
                 "RULE FLEXIBILITY: Strict mechanical rules do NOT fit this beat — "
@@ -321,6 +371,10 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 "intent": intent,
                 "scene_mood": scene_mood,
                 "roll": roll_outcome.model_dump() if roll_outcome else None,
+                "hp": vitals.get("hp"),
+                "max_hp": vitals.get("max_hp"),
+                "damage_taken": damage_taken,
+                "player_dead": player_dead,
             }
             yield f"data: {json.dumps(meta)}\n\n"
             collected: list[str] = []
@@ -440,7 +494,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                             )
 
             chips = await pipeline.suggest_actions(full_reply, ruleset)
-            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'memory_promoted': proposal.promote, 'memory_reason': proposal.reason})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'hp': vitals.get('hp'), 'max_hp': vitals.get('max_hp'), 'damage_taken': damage_taken, 'player_dead': player_dead, 'memory_promoted': proposal.promote, 'memory_reason': proposal.reason})}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 
@@ -583,7 +637,11 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
     async def dm_start_story(body: StartStoryBody, request: Request):
         _check_invite_token(request)
         ruleset = _get_ruleset()
-        char = load_character(db) or {}
+        char = load_character(db) or {"name": "Adventurer", "level": 1, "ac": 12}
+        char["max_hp"] = int(char.get("max_hp") or 20)
+        char["hp"] = char["max_hp"]
+        char["dead"] = False
+        save_character(db, char)
         char_summary = (
             f"{char.get('name', 'Adventurer')} Lv {char.get('level', 1)} "
             f"{char.get('race', '')} {char.get('character_class') or char.get('class', '')}"
@@ -642,6 +700,9 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             "text": text,
             "suggested_actions": chips,
             "starting_location": notes.starting_location if notes else "",
+            "hp": char["hp"],
+            "max_hp": char["max_hp"],
+            "player_dead": False,
         }
 
     @router.post("/dm/recap")

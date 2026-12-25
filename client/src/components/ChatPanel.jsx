@@ -5,13 +5,30 @@ import { apiHeaders } from '../apiHeaders';
 
 const API = '';
 
+function renderInlineMarkdown(text) {
+  const cleaned = (text || '').replace(/\[\s*cue\s*:\s*[^\]]+\]\s*/gi, '').trim();
+  const parts = cleaned.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+      return <em key={idx}>{part.slice(1, -1)}</em>;
+    }
+    return part;
+  });
+}
+
 export default function ChatPanel() {
   const [messages, setMessages] = useState([
-    { role: 'dm', content: 'Welcome to the D&D Sandbox Engine. Faction simulation is online. You are standing at the edge of the Whispering Woods. What do you do?' }
+    { role: 'dm', content: 'Welcome to the D&D Sandbox Engine. Click Start Story to begin.' }
   ]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [currentLocation, setCurrentLocation] = useState('');
+  const [hp, setHp] = useState(20);
+  const [maxHp, setMaxHp] = useState(20);
+  const [playerDead, setPlayerDead] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
@@ -62,8 +79,11 @@ export default function ChatPanel() {
           let data;
           try { data = JSON.parse(line.slice(6)); } catch { continue; }
 
-          if (data.type === 'meta' && data.roll) {
-            metaRoll = data.roll.summary;
+          if (data.type === 'meta') {
+            if (data.roll) metaRoll = data.roll.summary;
+            if (typeof data.hp === 'number') setHp(data.hp);
+            if (typeof data.max_hp === 'number') setMaxHp(data.max_hp);
+            if (data.player_dead) setPlayerDead(true);
           }
           if (data.type === 'error' || data.error) {
             const errMsg = data.message || data.error || 'DM request failed.';
@@ -73,10 +93,15 @@ export default function ChatPanel() {
           }
           if (data.type === 'done' || data.done) {
             const chips = data.suggested_actions || data.suggestions || [];
-            if (chips.length) setSuggestions(chips);
+            if (chips.length && !data.player_dead) setSuggestions(chips);
             if (data.location) setCurrentLocation(data.location);
+            if (typeof data.hp === 'number') setHp(data.hp);
+            if (typeof data.max_hp === 'number') setMaxHp(data.max_hp);
+            if (data.player_dead) setPlayerDead(true);
             const badges = [];
             if (metaRoll) badges.push(`🎲 ${metaRoll}`);
+            if (data.damage_taken > 0) badges.push(`💔 -${data.damage_taken} HP`);
+            if (data.player_dead) badges.push('☠ DEAD');
             if (data.location) badges.push(`📍 ${data.location}`);
             if (data.clocks_ticked?.length) badges.push(`⏳ ${data.clocks_ticked.length} clock`);
             if (data.memory_promoted) badges.push(`🧠 Saved (${data.memory_reason || 'episode'})`);
@@ -150,6 +175,9 @@ export default function ChatPanel() {
       const data = await res.json();
       setMessages([{ role: 'dm', content: data.text }]);
       if (data.starting_location) setCurrentLocation(data.starting_location);
+      if (typeof data.hp === 'number') setHp(data.hp);
+      if (typeof data.max_hp === 'number') setMaxHp(data.max_hp);
+      setPlayerDead(Boolean(data.player_dead));
       if (data.suggested_actions?.length) setSuggestions(data.suggested_actions);
     } catch (err) {
       setMessages(prev => [...prev, { role: 'dm', content: `Could not launch the opening scene (${err.message || 'connection failed'}).` }]);
@@ -163,9 +191,12 @@ export default function ChatPanel() {
       <div className="app-header">
         <h1 style={{ fontSize: 'clamp(1.1rem, 4.5vw, 1.5rem)', whiteSpace: 'nowrap' }}>
           Dungeon Master
-          {currentLocation && (
-            <span style={{ display: 'block', fontSize: '0.68rem', fontWeight: 500, color: 'var(--text-secondary)', marginTop: '1px' }}>
-              📍 {currentLocation}
+          {(currentLocation || typeof hp === 'number') && (
+            <span style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.68rem', fontWeight: 600, color: 'var(--text-secondary)', marginTop: '2px' }}>
+              {currentLocation && <span>📍 {currentLocation}</span>}
+              <span style={{ color: playerDead ? '#f87171' : hp / maxHp > 0.5 ? '#34d399' : hp / maxHp > 0.25 ? '#fbbf24' : '#f87171' }}>
+                {playerDead ? '☠ DEAD (0/' + maxHp + ')' : `❤ ${hp}/${maxHp}`}
+              </span>
             </span>
           )}
         </h1>
@@ -203,7 +234,7 @@ export default function ChatPanel() {
               </span>
               {msg.role === 'dm' && msg.content && <SpeakButton text={msg.content} label="Listen" />}
             </div>
-            <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content.replace(/\[\s*cue\s*:\s*[^\]]+\]\s*/gi, '').trim()}</div>
+            <div style={{ whiteSpace: 'pre-wrap' }}>{renderInlineMarkdown(msg.content)}</div>
             {msg.badges?.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
                 {msg.badges.map((b, bi) => (
@@ -247,9 +278,10 @@ export default function ChatPanel() {
           type="text"
           className="chat-input"
           value={input}
+          disabled={playerDead}
           onChange={(e) => { setInput(e.target.value); if (e.target.value) setSuggestions([]); }}
           onKeyDown={(e) => e.key === 'Enter' && handleSend()}
-          placeholder="What do you do?"
+          placeholder={playerDead ? 'You died — click Start Story to begin a new run.' : 'What do you do?'}
           autoFocus
         />
         <button
