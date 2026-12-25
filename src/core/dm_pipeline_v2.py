@@ -7,7 +7,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from agent_runtime.contracts import RunContext
+from agent_runtime.contracts import RunContext, RunRequest
 
 from .ai_clients import DecisionClient, EmbeddingClient, RerankClient
 from .dm_context_pipeline import DM_PROVIDER_ORDER, build_dm_context_pipeline
@@ -157,17 +157,19 @@ class DMPipelineV2:
         roll_outcome: RollOutcome | None = None,
     ) -> str:
         """Assemble the DM user prompt via MAR's ``ContextPipeline``."""
-        run_ctx = RunContext(
+        req = RunRequest(
             run_id=f"dm-{uuid.uuid4().hex[:12]}",
+            agent_id="dnd-dm",
+            input=player_input,
             metadata={
                 "state_snapshot": state_snapshot,
                 "recalled_snippets": recalled_snippets,
                 "history_text": history_text,
-                "player_input": player_input,
                 "intent": intent,
                 "roll_summary": roll_outcome.summary if roll_outcome is not None else "",
             },
         )
+        run_ctx = RunContext.from_request(req)
         fragments = await self.context_pipeline.assemble(DM_PROVIDER_ORDER, context=run_ctx)
         return "\n\n".join(str(f.content) for f in fragments if f.content)
 

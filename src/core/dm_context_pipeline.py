@@ -16,7 +16,7 @@ from agent_runtime.contracts import RunContext
 
 class _CampaignStateProvider:
     async def provide(self, *, context: RunContext) -> Sequence[ContextFragment]:
-        snapshot = str(context.metadata.get("state_snapshot", "")).strip()
+        snapshot = str(context.request.metadata.get("state_snapshot", "")).strip()
         if not snapshot:
             return ()
         return (
@@ -31,7 +31,7 @@ class _CampaignStateProvider:
 
 class _RecalledMemoryProvider:
     async def provide(self, *, context: RunContext) -> Sequence[ContextFragment]:
-        snippets = context.metadata.get("recalled_snippets") or []
+        snippets = context.request.metadata.get("recalled_snippets") or []
         clean = [str(s).strip() for s in snippets if str(s).strip()]
         if not clean:
             return ()
@@ -47,7 +47,7 @@ class _RecalledMemoryProvider:
 
 class _RecentHistoryProvider:
     async def provide(self, *, context: RunContext) -> Sequence[ContextFragment]:
-        history = str(context.metadata.get("history_text", "")).strip()
+        history = str(context.request.metadata.get("history_text", "")).strip()
         if not history:
             return ()
         return (
@@ -62,9 +62,10 @@ class _RecentHistoryProvider:
 
 class _PlayerTurnProvider:
     async def provide(self, *, context: RunContext) -> Sequence[ContextFragment]:
-        intent = str(context.metadata.get("intent", "roleplay"))
-        roll_summary = str(context.metadata.get("roll_summary", "")).strip()
-        player_input = str(context.metadata.get("player_input", "")).strip()
+        meta = context.request.metadata
+        intent = str(meta.get("intent", "roleplay"))
+        roll_summary = str(meta.get("roll_summary", "")).strip()
+        player_input = str(context.request.input or meta.get("player_input", "")).strip()
 
         parts = [f"### PLAYER INTENT (hint): {intent}"]
         if roll_summary:
