@@ -1,5 +1,5 @@
 @echo off
-title D^&D Sandbox Engine
+title D^&D Sandbox Engine v2
 cd /d "%~dp0"
 setlocal enabledelayedexpansion
 
@@ -11,17 +11,22 @@ if exist "%~dp0.env" (
 )
 
 if not defined DND_APP_HOST set "DND_APP_HOST=0.0.0.0"
-if not defined DND_APP_PORT set "DND_APP_PORT=8000"
+if not defined DND_APP_PORT set "DND_APP_PORT=8001"
 if not defined DND_LOCAL_URL set "DND_LOCAL_URL=http://127.0.0.1:%DND_APP_PORT%"
+if not defined DECISION_URL set "DECISION_URL=http://127.0.0.1:8090"
+if not defined EMBED_URL set "EMBED_URL=http://127.0.0.1:8801/v1"
+if not defined RERANK_URL set "RERANK_URL=http://127.0.0.1:8804/v1"
+if not defined QDRANT_URL set "QDRANT_URL=http://127.0.0.1:6335"
+if not defined DND_QDRANT_COLLECTION set "DND_QDRANT_COLLECTION=dnd_kgk_768"
 
 echo.
 echo  ================================================
-echo   D^&D Sandbox Engine - Starting up
+echo   D^&D Sandbox Engine v2 - Starting up
 echo  ================================================
 echo.
 
 REM --- 1. Build frontend ----------------------------------------------------
-echo [1/3] Building frontend (picks up any code changes)...
+echo [1/4] Building frontend...
 cd client
 if not exist "node_modules" (
     echo        Installing packages first...
@@ -36,9 +41,25 @@ if errorlevel 1 (
     exit /b 1
 )
 cd ..
-echo        Done.
+echo        Frontend OK.
 
-REM --- 2. Cloudflare Tunnel (optional) --------------------------------------
+REM --- 2. Check shared services (read-only; never starts/stops shared servers)
+echo.
+echo [2/4] Checking shared local services...
+powershell -NoProfile -Command ^
+  "$checks = @(" ^
+    "@{Name='Decision (:8090)'; Url='%DECISION_URL%/health'}," ^
+    "@{Name='Embed    (:8801)'; Url='%EMBED_URL%/models'}," ^
+    "@{Name='Rerank   (:8804)'; Url='%RERANK_URL%/models'}," ^
+    "@{Name='Qdrant   (:6335)'; Url='%QDRANT_URL%/collections'}" ^
+  ");" ^
+  "foreach ($c in $checks) {" ^
+    "try { $r = Invoke-WebRequest -Uri $c.Url -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop; Write-Host ('       [OK]      ' + $c.Name) }" ^
+    "catch { Write-Host ('       [OFFLINE] ' + $c.Name + ' (will degrade gracefully)') }" ^
+  "}"
+
+REM --- 3. Cloudflare Tunnel (optional) --------------------------------------
+echo.
 set "CF_LOG=%TEMP%\dnd_cloudflared.log"
 set "CF_URL="
 if not defined CLOUDFLARE_TUNNEL_ENABLED set "CLOUDFLARE_TUNNEL_ENABLED=false"
@@ -53,7 +74,7 @@ if exist "%~dp0cloudflared.exe" (
 )
 
 if /i "%CLOUDFLARE_TUNNEL_ENABLED%"=="true" (
-    echo [2/3] Starting named Cloudflare Tunnel...
+    echo [3/4] Starting named Cloudflare Tunnel...
     if not defined CLOUDFLARED (
         echo        cloudflared.exe not found - local only.
     ) else if not defined CLOUDFLARE_TUNNEL_NAME (
@@ -76,27 +97,35 @@ if /i "%CLOUDFLARE_TUNNEL_ENABLED%"=="true" (
         echo        Public:  !CF_URL!
     )
 ) else (
-    echo [2/3] Cloudflare Tunnel disabled - local only.
+    echo [3/4] Cloudflare Tunnel disabled - local only.
 )
 
-REM --- 3. Launch FastAPI server ---------------------------------------------
+REM --- 4. Launch FastAPI v2 server via uv -----------------------------------
 echo.
-echo [3/3] Starting server...
+echo [4/4] Starting D^&D v2 server...
 echo  -----------------------------------------------------
-echo   Local:    %DND_LOCAL_URL%
+echo   Local:       %DND_LOCAL_URL%
+echo   Health:      %DND_LOCAL_URL%/api/health
 if defined CF_URL (
-echo   Public:   !CF_URL!
+echo   Public:      !CF_URL!
 )
-echo   Stack:    OpenRouter/Cloud + KGK/NetworkX + SQLite
-echo   Shared:   Decision :8090 ^| Embed :8801 ^| Rerank :8804
-echo   Dev tip:  Ctrl+Shift+D in the UI opens Dev Panel
+echo   LLM Profile: %LLM_PROFILE% (Voice: %VOICE_MODEL%)
+echo   Stores:      SQLite + KGK/NetworkX + Qdrant (%DND_QDRANT_COLLECTION%)
+echo   Shared:      Decision %DECISION_URL%
+echo                Embed    %EMBED_URL%
+echo                Rerank   %RERANK_URL%
 echo  -----------------------------------------------------
 echo.
 
-start /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep 5; Start-Process '%DND_LOCAL_URL%'"
+set "UV_EXE=uv"
+where uv >nul 2>&1
+if errorlevel 1 (
+    if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_EXE=%USERPROFILE%\.local\bin\uv.exe"
+)
+
+start /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep 4; Start-Process '%DND_LOCAL_URL%'"
 
 cd src
-call "%~dp0.venv\Scripts\activate.bat" 2>nul
-python -m uvicorn api.app:app --host %DND_APP_HOST% --port %DND_APP_PORT%
+"%UV_EXE%" run --no-sync python -m uvicorn api.app:app --host %DND_APP_HOST% --port %DND_APP_PORT%
 
 pause
