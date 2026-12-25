@@ -234,6 +234,49 @@ class CampaignMemoryScope:
         except Exception as exc:
             print(f"[KGK] record_turn skipped ({exc})")
 
+    def record_episode(self, episode: Any) -> bool:
+        """Persist a promoted three-state ``MemoryEpisode`` into KGK + NetworkX."""
+        try:
+            from models.entity import EntityCreate
+            from models.relation import RelationCreate
+            from models.statement import StatementCreate
+            from provenance.models import ProvenanceRecord
+
+            if not getattr(episode, "channels", None):
+                return False
+            for rec in episode.channels:
+                self.campaign_scope.ingest(
+                    StatementCreate(
+                        subject=EntityCreate(
+                            label=episode.episode_id,
+                            type="Event",
+                            namespace=self.campaign_ns,
+                        ),
+                        relation=RelationCreate(
+                            label=f"has_{rec.channel.value}",
+                            type=f"episode_{rec.channel.value}",
+                            namespace=self.campaign_ns,
+                        ),
+                        object=EntityCreate(
+                            label=rec.text[:80],
+                            type=rec.channel.value.title(),
+                            namespace=self.campaign_ns,
+                        ),
+                        namespace=self.campaign_ns,
+                        provenance=ProvenanceRecord(
+                            source="narrator",
+                            source_id=episode.episode_id,
+                            extractor="dnd_three_state_admission",
+                        ),
+                        properties=rec.to_embedding_payload(),
+                    )
+                )
+            self.save_networkx_graph()
+            return True
+        except Exception as exc:
+            print(f"[KGK] record_episode skipped ({exc})")
+            return False
+
     def record_lore(
         self,
         *,
@@ -350,6 +393,8 @@ class CampaignMemoryHub:
 
         conn = sqlite3.connect(str(self.kgk_db_path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         event_store = SqliteEventStore(connection=conn)
         graph_store = SqliteGraphStore(connection=conn)
         emb_store = self._qdrant_store if self._qdrant_store is not None else InMemoryEmbeddingStore()

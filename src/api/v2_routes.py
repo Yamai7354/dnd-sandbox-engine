@@ -30,6 +30,7 @@ from core.lorebook import (
     save_lore_entries,
 )
 from core.memory.hub import CampaignMemoryHub
+from core.memory.three_state import evaluate_turn_admission
 from core.game_persistence import (
     _load,
     _upsert,
@@ -328,23 +329,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             full_reply = "".join(collected).strip()
             add_chat_message(db, "user", body.message)
             add_chat_message(db, "assistant", full_reply)
-            campaign_scope.record_turn(
-                player_id=body.player_id,
-                player_input=body.message,
-                dm_reply=full_reply,
-                intent=intent,
-                location=current_loc,
-            )
-            turn_text = f"[{current_loc}] {body.message} -> {full_reply[:240]}"
-            turn_vecs = await pipeline.embed.embed([turn_text])
-            if turn_vecs and turn_vecs[0]:
-                campaign_scope.upsert_vector(
-                    entity_id=f"turn:{uuid.uuid4().hex}",
-                    vector=turn_vecs[0],
-                    text=turn_text,
-                    model=pipeline.embed.model,
-                    metadata={"intent": intent, "location": current_loc, "player_id": body.player_id},
-                )
+
             director_updated = False
             if director_notes is not None:
                 director_notes.turn_counter += 1
@@ -380,8 +365,35 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                     except Exception as exc:
                         print(f"[Director] Replan skipped ({exc})")
                 save_director_notes(db, director_notes)
+
+            proposal = await evaluate_turn_admission(
+                player_id=body.player_id,
+                player_input=body.message,
+                dm_reply=full_reply,
+                intent=intent,
+                location=current_loc,
+                scene_mood=scene_mood,
+                roll_summary=roll_outcome.summary if roll_outcome else "",
+                director_updated=director_updated,
+                decision_client=pipeline.decision,
+            )
+            if proposal.promote and proposal.episode is not None:
+                campaign_scope.record_episode(proposal.episode)
+                texts = [rec.text for rec in proposal.episode.channels]
+                vecs = await pipeline.embed.embed(texts)
+                if vecs and len(vecs) == len(proposal.episode.channels):
+                    for rec, vec in zip(proposal.episode.channels, vecs):
+                        if vec:
+                            campaign_scope.upsert_vector(
+                                entity_id=rec.record_id,
+                                vector=vec,
+                                text=rec.text,
+                                model=pipeline.embed.model,
+                                metadata=rec.to_embedding_payload(),
+                            )
+
             chips = await pipeline.suggest_actions(full_reply, ruleset)
-            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'memory_promoted': proposal.promote, 'memory_reason': proposal.reason})}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 
