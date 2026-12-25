@@ -61,10 +61,16 @@ export default function RulesPanel() {
       setStatusMsg('Could not reach v2 rules API.');
     }
     try {
-      const vRes = await fetch('/api/v2/speech/voices');
-      if (vRes.ok) setVoices((await vRes.json()).voices || []);
+      const sRes = await fetch('/api/v2/speech/status');
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        if (sData.configured) {
+          const vRes = await fetch('/api/v2/speech/voices');
+          if (vRes.ok) setVoices((await vRes.json()).voices || []);
+        }
+      }
     } catch {
-      // ElevenLabs optional
+      // ElevenLabs disabled or unavailable
     }
   };
 

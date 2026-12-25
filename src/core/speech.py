@@ -86,8 +86,12 @@ class SpeechService:
         self.default_voice_id = (default_voice_id or os.getenv("ELEVENLABS_DM_VOICE_ID", DEFAULT_DM_VOICE)).strip()
 
     @property
+    def enabled(self) -> bool:
+        return os.getenv("SPEECH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+    @property
     def configured(self) -> bool:
-        return bool(self.api_key)
+        return self.enabled and bool(self.api_key)
 
     async def synthesize(
         self,

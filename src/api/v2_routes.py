@@ -407,6 +407,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
     @router.get("/speech/status")
     async def speech_status():
         return {
+            "enabled": speech.enabled,
             "configured": speech.configured,
             "tts_model": speech.tts_model,
             "stt_model": speech.stt_model,
