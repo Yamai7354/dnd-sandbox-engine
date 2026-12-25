@@ -28,6 +28,16 @@ INTENT_OPTIONS = [
 ]
 DIFFICULTY_OPTIONS = ["easy", "medium", "hard", "deadly"]
 MOOD_OPTIONS = ["tense", "warm", "eerie", "urgent", "hushed", "combat"]
+REPLY_MODE_OPTIONS = ["brief_answer", "conversation", "calm_beat", "consequence", "reveal"]
+NPC_VOICE_OPTIONS = ["warm", "nervous", "blunt", "sarcastic", "tired", "eager", "guarded", "hostile"]
+
+REPLY_MODE_HINTS: dict[str, str] = {
+    "brief_answer": "Keep it brief and direct — answer what the player asked or checked, then stop.",
+    "conversation": "Focus on natural dialogue and what this person actually wants right now.",
+    "calm_beat": "Keep it short, plain, and unhurried. Give the scene room to breathe.",
+    "consequence": "Deliver concrete fallout from the action/roll and move the scene forward.",
+    "reveal": "Pay off the clue or secret clearly with fresh information.",
+}
 
 
 def _parse_json_object(raw: str) -> dict[str, Any]:
@@ -139,8 +149,14 @@ class DMPipelineV2:
             kind="choice",
             options=["none", "advantage", "disadvantage"],
         )
-        intent, roll_res, diff_res, mood_res, rules_fit_res, shift_res, adv_res = await asyncio.gather(
-            intent_task, roll_task, diff_task, mood_task, rules_fit_task, shift_task, adv_task
+        mode_task = self.decision.decide(
+            "What response shape fits this tabletop RPG player turn best?\n"
+            f"Player: {player_input}",
+            kind="choice",
+            options=REPLY_MODE_OPTIONS,
+        )
+        intent, roll_res, diff_res, mood_res, rules_fit_res, shift_res, adv_res, mode_res = await asyncio.gather(
+            intent_task, roll_task, diff_task, mood_task, rules_fit_task, shift_task, adv_task, mode_task
         )
 
         needs_roll = False
@@ -192,15 +208,55 @@ class DMPipelineV2:
             if a_choice in ("advantage", "disadvantage"):
                 auto_advantage = a_choice
 
+        reply_mode = "calm_beat"
+        if isinstance(mode_res, dict):
+            rm_choice = mode_res.get("choice") or mode_res.get("answer") or mode_res.get("value")
+            if isinstance(rm_choice, str) and rm_choice in REPLY_MODE_OPTIONS:
+                reply_mode = rm_choice
+
         return {
             "intent": intent,
             "needs_roll": needs_roll,
             "rules_fit": rules_fit,
             "story_shifted": story_shifted,
             "advantage": auto_advantage,
+            "reply_mode": reply_mode,
             "difficulty": difficulty,
             "scene_mood": scene_mood,
         }
+
+    async def pick_npc_voice(self, *, player_input: str, location: str = "") -> str:
+        """Pick a distinct NPC speaking vibe via local Decision (:8090)."""
+        res = await self.decision.decide(
+            f"Location: {location or 'scene'}\nPlayer: {player_input[:200]}\n"
+            "What distinct voice/attitude fits the NPC speaking in this moment (avoid flat/generic)?",
+            kind="choice",
+            options=NPC_VOICE_OPTIONS,
+        )
+        if isinstance(res, dict):
+            choice = res.get("choice") or res.get("answer") or res.get("value")
+            if isinstance(choice, str) and choice in NPC_VOICE_OPTIONS:
+                return choice
+        return ""
+
+    async def check_is_stalling(self, *, prev_dm_reply: str, latest_dm_reply: str) -> bool:
+        """Detect if the latest DM reply is circling the same scene/tension without progress."""
+        if not prev_dm_reply.strip() or not latest_dm_reply.strip():
+            return False
+        res = await self.decision.decide(
+            f"Previous DM beat: {prev_dm_reply[:350]}\n\n"
+            f"Latest DM beat: {latest_dm_reply[:350]}\n\n"
+            "Is the latest beat repeating the same scene/tension without meaningfully advancing anything?",
+            kind="noul",
+        )
+        if isinstance(res, dict):
+            ans = res.get("answer")
+            return (
+                ans is True
+                or (isinstance(ans, str) and ans.strip().lower() in ("yes", "true", "1"))
+                or (isinstance(res.get("score"), (int, float)) and float(res["score"]) >= 0.72)
+            )
+        return False
 
     async def assess_damage_severity(
         self,

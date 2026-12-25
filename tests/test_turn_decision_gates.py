@@ -39,6 +39,12 @@ class _StubDecision:
             return {"choice": "colder"}
         if "tactical advantage" in prompt:
             return {"choice": "advantage"}
+        if "response shape fits" in prompt:
+            return {"choice": "conversation"}
+        if "distinct voice/attitude" in prompt:
+            return {"choice": "sarcastic"}
+        if "repeating the same scene/tension" in prompt:
+            return {"answer": True}
         if options:
             return {"choice": options[0]}
         return {"answer": False}
@@ -90,3 +96,13 @@ async def test_decision_gates_story_shift_clocks_and_location() -> None:
         dm_reply="Her eyes narrow coldly.",
     )
     assert shift == "colder"
+    assert assessment["reply_mode"] == "conversation"
+
+    vibe = await pipeline.pick_npc_voice(player_input="I ask the guard for directions.", location="Gate")
+    assert vibe == "sarcastic"
+
+    stalling = await pipeline.check_is_stalling(
+        prev_dm_reply="The bell hums and the water rises.",
+        latest_dm_reply="The bell hums again and the water keeps rising.",
+    )
+    assert stalling is True

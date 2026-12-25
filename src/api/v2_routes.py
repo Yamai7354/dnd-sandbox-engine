@@ -27,7 +27,7 @@ from core.character_creator import (
     load_catalog_archetypes,
 )
 from core.database import add_chat_message, get_recent_history
-from core.dm_pipeline_v2 import DMPipelineV2
+from core.dm_pipeline_v2 import DMPipelineV2, REPLY_MODE_HINTS
 from core.lorebook import (
     LoreEntry,
     load_lore_entries,
@@ -350,6 +350,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         scene_mood = assessment["scene_mood"]
         rules_fit = assessment.get("rules_fit", True)
         story_shifted = assessment.get("story_shifted", False)
+        reply_mode = assessment.get("reply_mode", "calm_beat")
         should_roll = (
             ruleset.core_roll != "diceless"
             and (body.roll_check or (rules_fit and assessment["needs_roll"]))
@@ -524,6 +525,18 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             if earned_interrupt:
                 is_quiet_turn = False
 
+        # Dynamic Decision-picked steering nudge (replaces bloated static prompt rules)
+        steer_parts: list[str] = []
+        mode_hint = REPLY_MODE_HINTS.get(reply_mode)
+        if mode_hint:
+            steer_parts.append(f"MODE ({reply_mode}): {mode_hint}")
+        if reply_mode == "conversation" or intent == "persuade":
+            npc_vibe = await pipeline.pick_npc_voice(player_input=body.message, location=current_loc)
+            if npc_vibe:
+                steer_parts.append(f"NPC VOICE: {npc_vibe}.")
+        if steer_parts:
+            director_text = ("\n".join(steer_parts) + "\n\n" + director_text).strip()
+
         if earned_interrupt and not triggered_clocks:
             director_text = (
                 "INTERRUPT NOW: The player just walked into a planned trap, ambush, or twist from your notebook! "
@@ -628,11 +641,17 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                                 {"faction": fac.name, "standing": fac.standing},
                             )
 
+            prev_dm = next((m.content for m in reversed(recent) if m.role == "assistant"), "")
+            stalling = await pipeline.check_is_stalling(
+                prev_dm_reply=prev_dm,
+                latest_dm_reply=full_reply,
+            )
+
             director_updated = False
             if active_director is not None:
                 active_director.turn_counter += 1
-                # Use quiet turns too — the DM quietly plans quests, NPC moves & surprises instead of blabbing
-                if is_quiet_turn or story_shifted or should_replan_director(active_director, intent=intent):
+                # Use quiet turns & stalling beats to pivot/plan off-screen
+                if stalling or is_quiet_turn or story_shifted or should_replan_director(active_director, intent=intent):
                     try:
                         all_refl = campaign_scope.recall_episodes_for_reflection(
                             limit=0,
