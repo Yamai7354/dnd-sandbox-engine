@@ -202,7 +202,7 @@ export default function ChatPanel() {
               </span>
               {msg.role === 'dm' && msg.content && <SpeakButton text={msg.content} label="Listen" />}
             </div>
-            <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
+            <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content.replace(/\[\s*cue\s*:\s*[^\]]+\]\s*/gi, '').trim()}</div>
             {msg.badges?.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
                 {msg.badges.map((b, bi) => (

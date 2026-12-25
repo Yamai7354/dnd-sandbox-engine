@@ -47,21 +47,39 @@ class DecisionClient:
         *,
         kind: str = "choice",
         options: list[str] | None = None,
+        state: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> dict[str, Any] | None:
-        """Send a typed decision request (``choice``, ``noul``, or ``score``)."""
+        """Send a typed decision request (``choice``, ``noul``, or ``score``) to ``/v1/systemone``."""
+        q_spec: dict[str, Any] = {"type": kind, "prompt": prompt}
+        if kind == "choice" and options:
+            q_spec["criteria"] = {str(opt): str(opt) for opt in options}
         payload: dict[str, Any] = {
             "model": self.model,
-            "kind": kind,
-            "prompt": prompt,
+            "state": state if state is not None else prompt,
+            "questions": {"q": q_spec},
         }
-        if options is not None:
-            payload["options"] = options
         try:
             async with httpx.AsyncClient(timeout=self.timeout, transport=transport) as client:
                 resp = await client.post(f"{self.base_url}/v1/systemone", json=payload)
                 resp.raise_for_status()
-                return resp.json()
+                body = resp.json()
+                ans = (body.get("answers") or {}).get("q")
+                if not isinstance(ans, dict):
+                    return body
+                ans_type = ans.get("type") or kind
+                if ans_type == "noul" and isinstance(ans.get("noul"), (int, float)):
+                    val = float(ans["noul"])
+                    return {"answer": val >= 0.5, "score": val, "noul": val, "raw": ans}
+                if ans_type == "choice":
+                    return {
+                        "choice": ans.get("choice"),
+                        "answer": ans.get("choice"),
+                        "confidence": ans.get("confidence", 0.0),
+                        "probabilities": ans.get("probabilities"),
+                        "raw": ans,
+                    }
+                return {"score": ans.get("score"), "raw": ans}
         except Exception as exc:
             print(f"[Decision] unavailable ({exc})")
             return None

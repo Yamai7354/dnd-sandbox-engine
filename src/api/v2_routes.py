@@ -367,8 +367,9 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 if changed:
                     save_clocks(db, clocks)
 
+            active_director = director_notes
             active_loc = current_loc
-            known_locs = [loc.name for loc in (director_notes.locations if director_notes else [])]
+            known_locs = [loc.name for loc in (active_director.locations if active_director else [])]
             new_loc = await pipeline.detect_location_change(
                 player_input=body.message,
                 dm_reply=full_reply,
@@ -380,26 +381,26 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 _upsert(db, "player_location", new_loc)
 
             director_updated = False
-            if director_notes is not None:
-                director_notes.turn_counter += 1
-                if story_shifted or should_replan_director(director_notes, intent=intent):
+            if active_director is not None:
+                active_director.turn_counter += 1
+                if story_shifted or should_replan_director(active_director, intent=intent):
                     try:
                         all_refl = campaign_scope.recall_episodes_for_reflection(
                             limit=0,
-                            exclude_episode_ids=set(director_notes.compacted_episode_ids),
+                            exclude_episode_ids=set(active_director.compacted_episode_ids),
                         )
-                        director_notes, _compacted = await compact_old_episodes(
+                        active_director, _compacted = await compact_old_episodes(
                             llm_router,
-                            notes=director_notes,
+                            notes=active_director,
                             episodes=all_refl.get("episodes") or [],
                         )
                         reflection = {
                             "visited_locations": all_refl.get("visited_locations") or [],
                             "episodes": (all_refl.get("episodes") or [])[-8:],
                         }
-                        director_notes, _ = await advance_director_plan(
+                        active_director, _ = await advance_director_plan(
                             llm_router,
-                            notes=director_notes,
+                            notes=active_director,
                             clocks=clocks,
                             recent_history=history_text,
                             player_input=body.message,
@@ -410,7 +411,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                         director_updated = True
                     except Exception as exc:
                         print(f"[Director] Replan skipped ({exc})")
-                save_director_notes(db, director_notes)
+                save_director_notes(db, active_director)
 
             proposal = await evaluate_turn_admission(
                 player_id=body.player_id,
