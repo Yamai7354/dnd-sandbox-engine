@@ -58,6 +58,7 @@ from core.story_director import (
     compact_old_episodes,
     director_notes_to_edges,
     format_director_notes_for_prompt,
+    format_scratchpad_for_prompt,
     generate_world_blueprint,
     load_director_notes,
     save_director_notes,
@@ -456,7 +457,24 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 body.message, director_notes.chapter_summaries, top_n=4
             )
             pruned_notes = director_notes.model_copy(update={"chapter_summaries": kept_chapters})
-        director_text = format_director_notes_for_prompt(pruned_notes)
+
+        # Unified locality-first context from KGK instead of dumping 16 KB of director_notes
+        local_ctx = campaign_scope.recall_local_world_context(current_loc, body.message)
+        has_graph_world = any(
+            local_ctx.get(k) for k in ("location_lines", "npc_lines", "faction_lines", "quest_lines")
+        )
+        if has_graph_world:
+            if len(local_ctx.get("faction_lines") or []) > 3:
+                local_ctx["faction_lines"] = await pipeline.rerank_list(
+                    body.message, local_ctx["faction_lines"], top_n=3
+                )
+            if len(local_ctx.get("quest_lines") or []) > 3:
+                local_ctx["quest_lines"] = await pipeline.rerank_list(
+                    body.message, local_ctx["quest_lines"], top_n=3
+                )
+            director_text = format_scratchpad_for_prompt(pruned_notes, local_ctx)
+        else:
+            director_text = format_director_notes_for_prompt(pruned_notes)
         # Mandatory catastrophe directive for any completed clock!
         triggered_clocks = [c for c in load_clocks(db) if c.completed]
         if triggered_clocks:

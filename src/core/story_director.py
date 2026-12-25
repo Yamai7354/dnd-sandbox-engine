@@ -201,6 +201,50 @@ def format_director_notes_for_prompt(notes: DirectorNotes | None) -> str:
     return "\n".join(lines)
 
 
+def format_scratchpad_for_prompt(
+    notes: DirectorNotes | None,
+    local_ctx: dict[str, list[str]] | None = None,
+) -> str:
+    """Lean DM scratchpad + ONLY locally relevant graph entities.
+
+    Replaces dumping the entire 16 KB ``dm_director_notes`` JSON blob every turn.
+    """
+    if notes is None and not local_ctx:
+        return ""
+    lines: list[str] = [
+        "(PRIVATE DM SCRATCHPAD — reveal secrets through play, never dump them verbatim.)"
+    ]
+    if notes is not None:
+        if notes.current_arc:
+            lines.append(f"Main Arc: {notes.current_arc}")
+        if notes.campaign_arc_recap:
+            lines.append(f"Earlier Campaign Recap:\n{notes.campaign_arc_recap}")
+        if notes.chapter_summaries:
+            lines.append(
+                "Relevant Chapters:\n"
+                + "\n".join(f"- Ch.{i + 1}: {s}" for i, s in enumerate(notes.chapter_summaries[-4:]))
+            )
+    if local_ctx:
+        if local_ctx.get("location_lines"):
+            lines.append("Current Location:\n" + "\n".join(f"- {x}" for x in local_ctx["location_lines"]))
+        if local_ctx.get("npc_lines"):
+            lines.append("NPCs Here / Mentioned:\n" + "\n".join(f"- {x}" for x in local_ctx["npc_lines"]))
+        if local_ctx.get("faction_lines"):
+            lines.append("Relevant Factions:\n" + "\n".join(f"- {x}" for x in local_ctx["faction_lines"]))
+        if local_ctx.get("quest_lines"):
+            lines.append("Relevant Quests:\n" + "\n".join(f"- {x}" for x in local_ctx["quest_lines"]))
+    if notes is not None:
+        if notes.active_threads:
+            lines.append("Active Threads:\n" + "\n".join(f"- {t}" for t in notes.active_threads[:4]))
+        if notes.foreshadowing:
+            lines.append("Foreshadowing:\n" + "\n".join(f"- {f}" for f in notes.foreshadowing[:3]))
+        if notes.next_beats:
+            lines.append("Planned Beats:\n" + "\n".join(f"- {b}" for b in notes.next_beats[:3]))
+        if notes.secret_twists:
+            lines.append("Hidden Twists:\n" + "\n".join(f"- {s}" for s in notes.secret_twists[:3]))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Knowledge Graph Projection
 # ---------------------------------------------------------------------------
@@ -244,7 +288,7 @@ def director_notes_to_edges(notes: DirectorNotes, *, world_id: str = "default") 
                 f"loc:{_slug(loc.name)}",
                 loc.name,
                 NodeType.CATEGORY,
-                {"kind": loc.kind, "description": loc.description, "secret": loc.secret, "connected_to": loc.connected_to},
+                {"name": loc.name, "kind": loc.kind, "description": loc.description, "secret": loc.secret, "connected_to": loc.connected_to},
             )
         )
 

@@ -398,6 +398,96 @@ class CampaignMemoryScope:
             print(f"[KGK] recall_episodes_for_reflection skipped ({exc})")
             return {"visited_locations": [], "episodes": []}
 
+    def recall_local_world_context(self, location: str, query: str = "") -> dict[str, list[str]]:
+        """Pull ONLY locally relevant world entities from ``dnd:world:*`` in KGK.
+
+        Avoids dumping off-screen NPCs or distant locations into every prompt:
+        - ``location_lines``: the current location (plus its connected neighbors)
+        - ``npc_lines``: NPCs located here OR explicitly mentioned in ``query``
+        - ``faction_lines``: world factions (ready for ``:8804`` reranking)
+        - ``quest_lines``: active quests (ready for ``:8804`` reranking)
+        - ``lore_lines``: ``Lore`` entries stored in the world namespace
+        """
+        out: dict[str, list[str]] = {
+            "location_lines": [],
+            "npc_lines": [],
+            "faction_lines": [],
+            "quest_lines": [],
+            "lore_lines": [],
+        }
+        try:
+            all_stmts = getattr(self._kernel.store, "all_statements", None)
+            if not callable(all_stmts):
+                return out
+            loc_low = (location or "").strip().lower()
+            q_low = (query or "").strip().lower()
+            seen_keys: set[str] = set()
+
+            for stmt in all_stmts():
+                if getattr(stmt, "namespace", None) != self.world_ns:
+                    continue
+                props = getattr(stmt, "properties", None) or {}
+                obj_key = str(props.get("object_key") or "").strip()
+                if obj_key and obj_key in seen_keys:
+                    continue
+
+                if obj_key.startswith("loc:"):
+                    name = str(props.get("name") or obj_key[4:].replace("-", " ").title())
+                    if loc_low and name.lower() == loc_low:
+                        seen_keys.add(obj_key)
+                        conn = ", ".join(props.get("connected_to") or [])
+                        desc = str(props.get("description") or "")[:200]
+                        secret = str(props.get("secret") or "")[:180]
+                        line = f"Here — {name}: {desc}"
+                        if conn:
+                            line += f" | Paths: {conn}"
+                        if secret:
+                            line += f" | [Secret: {secret}]"
+                        out["location_lines"].append(line)
+                elif obj_key.startswith("npc:"):
+                    name = str(props.get("name") or "")
+                    npc_loc = str(props.get("location") or "").strip().lower()
+                    here = bool(loc_low and npc_loc == loc_low)
+                    mentioned = bool(name and name.lower() in q_low) or bool(npc_loc and npc_loc in q_low)
+                    if here or mentioned:
+                        seen_keys.add(obj_key)
+                        role = str(props.get("role") or "")
+                        motive = str(props.get("motive") or "")
+                        secret = str(props.get("secret") or "")
+                        out["npc_lines"].append(
+                            f"{name} ({role}, {props.get('location', '')}): motive={motive} | [Secret: {secret}]"
+                        )
+                elif obj_key.startswith("faction:"):
+                    name = str(props.get("name") or "")
+                    if not name:
+                        continue
+                    seen_keys.add(obj_key)
+                    standing = props.get("standing", 0)
+                    out["faction_lines"].append(
+                        f"{name} (standing {standing}): goal={props.get('goal', '')} | "
+                        f"if ignored={props.get('threat_if_ignored', '')} | [Secret: {props.get('secret', '')}]"
+                    )
+                elif obj_key.startswith("quest:"):
+                    title = str(props.get("title") or "")
+                    if not title:
+                        continue
+                    seen_keys.add(obj_key)
+                    kind = str(props.get("kind") or "story").upper()
+                    out["quest_lines"].append(
+                        f"[{kind}] {title} ({props.get('status', 'active')}): "
+                        f"{props.get('summary', '')} | stakes={props.get('stakes', '')}"
+                    )
+                elif props.get("entry_id") and props.get("content"):
+                    title = str(props.get("title") or "")
+                    seen_keys.add(str(props["entry_id"]))
+                    out["lore_lines"].append(
+                        f"[Lore/{props.get('category', 'world')}] {title}: {str(props['content'])[:300]}"
+                    )
+            return out
+        except Exception as exc:
+            print(f"[KGK] recall_local_world_context skipped ({exc})")
+            return out
+
 
 class CampaignMemoryHub:
     """Trusted owner of a campaign-isolated KGK kernel + optional Qdrant store."""
