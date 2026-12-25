@@ -39,17 +39,24 @@ export default function RulesPanel() {
   const [voices, setVoices] = useState([]);
   const [sessionPitch, setSessionPitch] = useState(null);
   const [worldIdea, setWorldIdea] = useState('');
+  const [lore, setLore] = useState([]);
+  const [loreTitle, setLoreTitle] = useState('');
+  const [loreKeywords, setLoreKeywords] = useState('');
+  const [loreContent, setLoreContent] = useState('');
+  const [lorePinned, setLorePinned] = useState(false);
 
   const loadAll = async () => {
     try {
-      const [pRes, rRes, cRes] = await Promise.all([
+      const [pRes, rRes, cRes, lRes] = await Promise.all([
         fetch('/api/v2/rulesets/presets'),
         fetch('/api/v2/ruleset'),
         fetch('/api/v2/clocks'),
+        fetch('/api/v2/lore'),
       ]);
       if (pRes.ok) setPresets((await pRes.json()).presets || []);
       if (rRes.ok) setRuleset(await rRes.json());
       if (cRes.ok) setClocks((await cRes.json()).clocks || []);
+      if (lRes.ok) setLore((await lRes.json()).entries || []);
     } catch {
       setStatusMsg('Could not reach v2 rules API.');
     }
@@ -183,6 +190,33 @@ export default function RulesPanel() {
     a.download = `dnd-campaign-${ruleset?.id || 'export'}.json`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const addLore = async () => {
+    if (!loreTitle.trim() || !loreContent.trim()) return;
+    const res = await fetch('/api/v2/lore', {
+      method: 'POST',
+      headers: apiHeaders(),
+      body: JSON.stringify({
+        title: loreTitle.trim(),
+        content: loreContent.trim(),
+        keywords: loreKeywords.split(',').map((k) => k.trim()).filter(Boolean),
+        pinned: lorePinned,
+      }),
+    });
+    if (res.ok) {
+      setLoreTitle('');
+      setLoreKeywords('');
+      setLoreContent('');
+      setLorePinned(false);
+      setStatusMsg('Lore indexed into KGK + Qdrant.');
+      loadAll();
+    }
+  };
+
+  const deleteLore = async (id) => {
+    await fetch(`/api/v2/lore/${id}`, { method: 'DELETE', headers: apiHeaders() });
+    loadAll();
   };
 
   const runSessionZero = async () => {
@@ -331,6 +365,47 @@ export default function RulesPanel() {
               <button type="button" onClick={() => tickClock(c.id)} style={btnStyle('rgba(239,68,68,0.2)')}>+1</button>
               <button type="button" onClick={() => deleteClock(c.id)} style={btnStyle('rgba(255,255,255,0.06)')}><Trash2 size={12} /></button>
             </div>
+          </div>
+        ))}
+      </div>
+
+      {/* World Lorebook */}
+      <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', fontWeight: 600 }}>World Lorebook (KGK + Qdrant)</div>
+        <input
+          value={loreTitle}
+          onChange={(e) => setLoreTitle(e.target.value)}
+          placeholder="Title (e.g. Glass Market)"
+          style={fieldStyle}
+        />
+        <input
+          value={loreKeywords}
+          onChange={(e) => setLoreKeywords(e.target.value)}
+          placeholder="Trigger keywords (comma-separated)"
+          style={fieldStyle}
+        />
+        <textarea
+          value={loreContent}
+          onChange={(e) => setLoreContent(e.target.value)}
+          placeholder="Lore fact or rule the DM should remember…"
+          rows={2}
+          style={{ ...fieldStyle, resize: 'vertical' }}
+        />
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <label style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+            <input type="checkbox" checked={lorePinned} onChange={(e) => setLorePinned(e.target.checked)} />
+            Always active (pinned)
+          </label>
+          <button type="button" onClick={addLore} style={btnStyle()}>
+            <Plus size={13} /> Save Lore
+          </button>
+        </div>
+        {lore.map((e) => (
+          <div key={e.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.75rem', gap: '6px', background: 'rgba(255,255,255,0.03)', padding: '5px 8px', borderRadius: '6px' }}>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {e.pinned ? '📌 ' : ''}{e.title}
+            </span>
+            <button type="button" onClick={() => deleteLore(e.id)} style={btnStyle('rgba(255,255,255,0.06)')}><Trash2 size={12} /></button>
           </div>
         ))}
       </div>

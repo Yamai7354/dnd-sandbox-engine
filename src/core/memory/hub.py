@@ -234,6 +234,42 @@ class CampaignMemoryScope:
         except Exception as exc:
             print(f"[KGK] record_turn skipped ({exc})")
 
+    def record_lore(
+        self,
+        *,
+        entry_id: str,
+        title: str,
+        content: str,
+        category: str = "world",
+        keywords: list[str] | None = None,
+    ) -> None:
+        """Persist a world lorebook entry into the ``dnd:world:*`` KGK namespace & NetworkX graph."""
+        try:
+            from models.entity import EntityCreate
+            from models.relation import RelationCreate
+            from models.statement import StatementCreate
+            from provenance.models import ProvenanceRecord
+
+            self.world_scope.ingest(
+                StatementCreate(
+                    subject=EntityCreate(label=f"world:{self.world_id}", type="World", namespace=self.world_ns),
+                    relation=RelationCreate(label=f"has_{_slug(category)}", type="Lore", namespace=self.world_ns),
+                    object=EntityCreate(label=title[:120], type=category.title(), namespace=self.world_ns),
+                    namespace=self.world_ns,
+                    provenance=ProvenanceRecord(source="seed", source_id=entry_id, extractor="dnd_lorebook"),
+                    properties={
+                        "entry_id": entry_id,
+                        "title": title,
+                        "content": content[:1200],
+                        "category": category,
+                        "keywords": list(keywords or []),
+                    },
+                )
+            )
+            self.save_networkx_graph()
+        except Exception as exc:
+            print(f"[KGK] record_lore skipped ({exc})")
+
     def recall_recent(self, *, limit: int = 12) -> list[str]:
         """Return compact text snippets from the campaign's KGK namespace for reranking."""
         try:

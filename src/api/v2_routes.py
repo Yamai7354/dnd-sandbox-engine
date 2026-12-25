@@ -22,6 +22,13 @@ from core.campaign_state import (
 )
 from core.database import add_chat_message, get_recent_history
 from core.dm_pipeline_v2 import DMPipelineV2
+from core.lorebook import (
+    LoreEntry,
+    load_lore_entries,
+    match_lore_entries,
+    parse_lorebook_import,
+    save_lore_entries,
+)
 from core.memory.hub import CampaignMemoryHub
 from core.game_persistence import (
     _load,
@@ -263,9 +270,10 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             if query_vecs and query_vecs[0]
             else []
         )
+        lore_hits = [e.to_snippet() for e in match_lore_entries(load_lore_entries(db), body.message)]
         kgk_snippets = campaign_scope.recall_recent(limit=8)
         combined_snippets: list[str] = []
-        for s in list(body.memory_snippets) + semantic_snippets + kgk_snippets:
+        for s in lore_hits + list(body.memory_snippets) + semantic_snippets + kgk_snippets:
             if s and s not in combined_snippets:
                 combined_snippets.append(s)
         recalled = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
@@ -442,6 +450,74 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             return {"voices": await speech.list_voices()}
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # ── World Lorebook (SQLite + KGK world:* + Qdrant dnd_kgk_768) ───────────
+
+    @router.get("/lore")
+    async def list_lore():
+        return {"entries": [e.model_dump() for e in load_lore_entries(db)]}
+
+    @router.post("/lore")
+    async def add_lore(entry: LoreEntry, request: Request):
+        _check_invite_token(request)
+        entries = load_lore_entries(db)
+        entries.append(entry)
+        save_lore_entries(db, entries)
+        campaign_scope.record_lore(
+            entry_id=entry.id,
+            title=entry.title,
+            content=entry.content,
+            category=entry.category,
+            keywords=entry.keywords,
+        )
+        vecs = await pipeline.embed.embed([entry.to_snippet()])
+        if vecs and vecs[0]:
+            campaign_scope.upsert_vector(
+                entity_id=f"lore:{entry.id}",
+                vector=vecs[0],
+                text=entry.to_snippet(),
+                model=pipeline.embed.model,
+                metadata={"category": entry.category, "title": entry.title, "entry_id": entry.id},
+            )
+        return entry.model_dump()
+
+    @router.post("/lore/import")
+    async def import_lore(body: dict[str, Any], request: Request):
+        _check_invite_token(request)
+        raw = body.get("markdown") if "markdown" in body else body
+        parsed = parse_lorebook_import(raw)
+        if not parsed:
+            raise HTTPException(status_code=400, detail="No valid lore entries found to import.")
+        existing = load_lore_entries(db)
+        existing.extend(parsed)
+        save_lore_entries(db, existing)
+        for entry in parsed:
+            campaign_scope.record_lore(
+                entry_id=entry.id,
+                title=entry.title,
+                content=entry.content,
+                category=entry.category,
+                keywords=entry.keywords,
+            )
+        vecs = await pipeline.embed.embed([e.to_snippet() for e in parsed])
+        if vecs:
+            for entry, vec in zip(parsed, vecs):
+                if vec:
+                    campaign_scope.upsert_vector(
+                        entity_id=f"lore:{entry.id}",
+                        vector=vec,
+                        text=entry.to_snippet(),
+                        model=pipeline.embed.model,
+                        metadata={"category": entry.category, "title": entry.title, "entry_id": entry.id},
+                    )
+        return {"imported": len(parsed), "entries": [e.model_dump() for e in parsed]}
+
+    @router.delete("/lore/{entry_id}")
+    async def delete_lore(entry_id: str, request: Request):
+        _check_invite_token(request)
+        entries = [e for e in load_lore_entries(db) if e.id != entry_id]
+        save_lore_entries(db, entries)
+        return {"ok": True}
 
     # ── Campaign Export / Import ─────────────────────────────────────────────
 
