@@ -126,8 +126,14 @@ class DMPipelineV2:
             f"(answer no for pure emotion, narrative transitions, or out-of-genre rules)?\nPlayer: {player_input}",
             kind="noul",
         )
-        intent, roll_res, diff_res, mood_res, rules_fit_res = await asyncio.gather(
-            intent_task, roll_task, diff_task, mood_task, rules_fit_task
+        shift_task = self.decision.decide(
+            "Does this player action likely cause a meaningful story shift (new clue, betrayal, "
+            "alliance, major risk, or change of plan) worth updating off-screen plot notes?\n"
+            f"Player: {player_input}",
+            kind="noul",
+        )
+        intent, roll_res, diff_res, mood_res, rules_fit_res, shift_res = await asyncio.gather(
+            intent_task, roll_task, diff_task, mood_task, rules_fit_task, shift_task
         )
 
         needs_roll = False
@@ -151,6 +157,16 @@ class DMPipelineV2:
             elif isinstance(rules_fit_res.get("score"), (int, float)):
                 rules_fit = float(rules_fit_res["score"]) >= 0.35
 
+        story_shifted = False
+        if isinstance(shift_res, dict):
+            sh_yes = shift_res.get("answer")
+            if isinstance(sh_yes, bool):
+                story_shifted = sh_yes
+            elif isinstance(sh_yes, str):
+                story_shifted = sh_yes.strip().lower() in ("yes", "true", "1")
+            elif isinstance(shift_res.get("score"), (int, float)):
+                story_shifted = float(shift_res["score"]) >= 0.7
+
         difficulty = "medium"
         if isinstance(diff_res, dict):
             d_choice = diff_res.get("choice") or diff_res.get("answer") or diff_res.get("value")
@@ -167,9 +183,85 @@ class DMPipelineV2:
             "intent": intent,
             "needs_roll": needs_roll,
             "rules_fit": rules_fit,
+            "story_shifted": story_shifted,
             "difficulty": difficulty,
             "scene_mood": scene_mood,
         }
+
+    async def evaluate_clock_ticks(
+        self,
+        clocks: list[Any],
+        *,
+        player_input: str,
+        dm_reply: str,
+    ) -> list[str]:
+        """Ask local Decision (:8090) in parallel which active clocks earned +1 tick."""
+        active = [c for c in clocks if not getattr(c, "completed", False)]
+        if not active:
+            return []
+
+        async def _check(clock: Any) -> str | None:
+            prompt = (
+                f"Clock: '{clock.label}' (kind: {clock.kind}, consequence: {clock.consequence or 'escalates'}).\n"
+                "Did this tabletop RPG turn genuinely advance this clock by 1 step? "
+                "Answer yes ONLY if time passed, noise/risk increased, or the threat progressed.\n"
+                f"Player: {player_input[:200]}\nDM: {dm_reply[:350]}"
+            )
+            res = await self.decision.decide(prompt, kind="noul")
+            if isinstance(res, dict):
+                ans = res.get("answer")
+                hit = (
+                    ans is True
+                    or (isinstance(ans, str) and ans.strip().lower() in ("yes", "true", "1"))
+                    or (isinstance(res.get("score"), (int, float)) and float(res["score"]) >= 0.72)
+                )
+                if hit:
+                    return str(clock.id)
+            return None
+
+        results = await asyncio.gather(*(_check(c) for c in active))
+        return [cid for cid in results if cid][:2]
+
+    async def detect_location_change(
+        self,
+        *,
+        player_input: str,
+        dm_reply: str,
+        current_location: str,
+        known_locations: list[str],
+    ) -> str | None:
+        """Detect movement between known locations using local Decision (:8090)."""
+        candidates = [loc for loc in known_locations if loc and loc != current_location]
+        if not candidates:
+            return None
+        moved_res = await self.decision.decide(
+            f"Current location: '{current_location}'.\n"
+            "Did the player physically arrive at a different named location in this turn?\n"
+            f"Player: {player_input[:200]}\nDM: {dm_reply[:350]}",
+            kind="noul",
+        )
+        moved = False
+        if isinstance(moved_res, dict):
+            ans = moved_res.get("answer")
+            moved = (
+                ans is True
+                or (isinstance(ans, str) and ans.strip().lower() in ("yes", "true", "1"))
+                or (isinstance(moved_res.get("score"), (int, float)) and float(moved_res["score"]) >= 0.72)
+            )
+        if not moved:
+            return None
+        options = [*candidates, "stay_here"]
+        pick_res = await self.decision.decide(
+            f"Which known location did the player arrive at?\n"
+            f"Player: {player_input[:200]}\nDM: {dm_reply[:350]}",
+            kind="choice",
+            options=options,
+        )
+        if isinstance(pick_res, dict):
+            choice = pick_res.get("choice") or pick_res.get("answer") or pick_res.get("value")
+            if isinstance(choice, str) and choice in candidates:
+                return choice
+        return None
 
     async def rerank_context(self, query: str, snippets: list[str], *, top_n: int = 6) -> list[str]:
         """Keep the most relevant memory/lore snippets via ``bge-reranker-v2-m3``."""

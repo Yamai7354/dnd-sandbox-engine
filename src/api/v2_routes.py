@@ -268,6 +268,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         intent = assessment["intent"]
         scene_mood = assessment["scene_mood"]
         rules_fit = assessment.get("rules_fit", True)
+        story_shifted = assessment.get("story_shifted", False)
         should_roll = (
             ruleset.core_roll != "diceless"
             and (body.roll_check or (rules_fit and assessment["needs_roll"]))
@@ -290,19 +291,17 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             if query_vecs and query_vecs[0]
             else []
         )
-        lore_entries = await recall_lore_semantically(
-            load_lore_entries(db),
-            body.message,
-            rerank_client=pipeline.rerank,
-            top_n=4,
-        )
-        lore_hits = [e.to_snippet() for e in lore_entries]
+        # Single merged :8804 rerank call (pinned lore always kept)
+        all_lore = load_lore_entries(db)
+        pinned_lore = [e.to_snippet() for e in all_lore if e.pinned]
+        candidate_lore = [e.to_snippet() for e in all_lore if not e.pinned]
         kgk_snippets = campaign_scope.recall_recent(limit=8)
         combined_snippets: list[str] = []
-        for s in lore_hits + list(body.memory_snippets) + semantic_snippets + kgk_snippets:
-            if s and s not in combined_snippets:
+        for s in candidate_lore + list(body.memory_snippets) + semantic_snippets + kgk_snippets:
+            if s and s not in combined_snippets and s not in pinned_lore:
                 combined_snippets.append(s)
-        recalled = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
+        reranked = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
+        recalled = pinned_lore + reranked
         recent = get_recent_history(db, limit=10)
         history_text = "\n".join(f"{m.role}: {m.content}" for m in recent)
         snapshot = _snapshot(player_id=body.player_id)
@@ -346,12 +345,45 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             add_chat_message(db, "user", body.message)
             add_chat_message(db, "assistant", full_reply)
 
+            # Local Decision (:8090) handles clock ticking + location changes every turn
+            clocks = load_clocks(db)
+            ticked_ids = await pipeline.evaluate_clock_ticks(
+                clocks, player_input=body.message, dm_reply=full_reply
+            )
+            if ticked_ids:
+                changed = False
+                for c in clocks:
+                    if c.id in ticked_ids and not c.completed:
+                        just_triggered = c.tick(1)
+                        changed = True
+                        if just_triggered:
+                            record_mechanic_event(
+                                db,
+                                "clock_triggered",
+                                f"Clock Filled: {c.label}",
+                                c.consequence or f"{c.label} reached {c.filled}/{c.segments}.",
+                                c.model_dump(),
+                            )
+                if changed:
+                    save_clocks(db, clocks)
+
+            active_loc = current_loc
+            known_locs = [loc.name for loc in (director_notes.locations if director_notes else [])]
+            new_loc = await pipeline.detect_location_change(
+                player_input=body.message,
+                dm_reply=full_reply,
+                current_location=current_loc,
+                known_locations=known_locs,
+            )
+            if new_loc:
+                active_loc = new_loc
+                _upsert(db, "player_location", new_loc)
+
             director_updated = False
             if director_notes is not None:
                 director_notes.turn_counter += 1
-                if should_replan_director(director_notes, intent=intent):
+                if story_shifted or should_replan_director(director_notes, intent=intent):
                     try:
-                        clocks = load_clocks(db)
                         all_refl = campaign_scope.recall_episodes_for_reflection(
                             limit=0,
                             exclude_episode_ids=set(director_notes.compacted_episode_ids),
@@ -365,7 +397,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                             "visited_locations": all_refl.get("visited_locations") or [],
                             "episodes": (all_refl.get("episodes") or [])[-8:],
                         }
-                        director_notes, tick_ids = await advance_director_plan(
+                        director_notes, _ = await advance_director_plan(
                             llm_router,
                             notes=director_notes,
                             clocks=clocks,
@@ -375,22 +407,6 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                             ruleset=ruleset,
                             reflection=reflection,
                         )
-                        if tick_ids:
-                            changed = False
-                            for c in clocks:
-                                if c.id in tick_ids and not c.completed:
-                                    just_triggered = c.tick(1)
-                                    changed = True
-                                    if just_triggered:
-                                        record_mechanic_event(
-                                            db,
-                                            "clock_triggered",
-                                            f"Clock Filled: {c.label}",
-                                            c.consequence or f"{c.label} reached {c.filled}/{c.segments}.",
-                                            c.model_dump(),
-                                        )
-                            if changed:
-                                save_clocks(db, clocks)
                         director_updated = True
                     except Exception as exc:
                         print(f"[Director] Replan skipped ({exc})")
@@ -401,10 +417,10 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 player_input=body.message,
                 dm_reply=full_reply,
                 intent=intent,
-                location=current_loc,
+                location=active_loc,
                 scene_mood=scene_mood,
                 roll_summary=roll_outcome.summary if roll_outcome else "",
-                director_updated=director_updated,
+                director_updated=director_updated or bool(ticked_ids),
                 decision_client=pipeline.decision,
             )
             if proposal.promote and proposal.episode is not None:
@@ -423,7 +439,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                             )
 
             chips = await pipeline.suggest_actions(full_reply, ruleset)
-            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'memory_promoted': proposal.promote, 'memory_reason': proposal.reason})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'memory_promoted': proposal.promote, 'memory_reason': proposal.reason})}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 
