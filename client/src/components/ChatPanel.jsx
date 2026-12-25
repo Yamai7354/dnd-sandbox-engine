@@ -124,12 +124,19 @@ export default function ChatPanel() {
         headers: apiHeaders(),
         body: JSON.stringify({ world_idea: genre, player_id: playerId }),
       });
-      if (!res.ok) throw new Error('Could not start story');
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errData = await res.json();
+          if (errData?.detail) detail = `${res.status}: ${errData.detail}`;
+        } catch { /* non-JSON */ }
+        throw new Error(detail);
+      }
       const data = await res.json();
       setMessages([{ role: 'dm', content: data.text }]);
       if (data.suggested_actions?.length) setSuggestions(data.suggested_actions);
-    } catch {
-      setMessages(prev => [...prev, { role: 'dm', content: 'Could not launch the opening scene. Check your API key and connection.' }]);
+    } catch (err) {
+      setMessages(prev => [...prev, { role: 'dm', content: `Could not launch the opening scene (${err.message || 'connection failed'}).` }]);
     } finally {
       setLoading(false);
     }
