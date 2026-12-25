@@ -382,6 +382,34 @@ async def generate_world_blueprint(
     return notes, clocks
 
 
+def format_reflection_context(reflection: dict[str, Any] | None) -> str:
+    """Format three-state episodes + visited locations for the Story Director to reflect on."""
+    if not reflection:
+        return ""
+    locs = [str(x) for x in (reflection.get("visited_locations") or []) if str(x).strip()]
+    episodes = reflection.get("episodes") or []
+    if not locs and not episodes:
+        return ""
+    parts: list[str] = []
+    if locs:
+        parts.append("Visited Locations (in order): " + " -> ".join(locs))
+    if episodes:
+        ep_lines: list[str] = []
+        for ep in episodes[-8:]:
+            loc = f"[{ep['location']}] " if ep.get("location") else ""
+            c = ep.get("content", "")
+            e = ep.get("experience", "")
+            p = ep.get("perspective", "")
+            line = f"- {loc}{ep.get('episode_id', '')}: CONTENT={c}"
+            if e:
+                line += f" | EXPERIENCE={e}"
+            if p:
+                line += f" | PERSPECTIVE={p}"
+            ep_lines.append(line)
+        parts.append("Recent Promoted Episodes (reflect — avoid repeating beats):\n" + "\n".join(ep_lines))
+    return "\n".join(parts)
+
+
 async def advance_director_plan(
     llm_router: ModelRouter,
     *,
@@ -391,17 +419,19 @@ async def advance_director_plan(
     player_input: str,
     dm_reply: str,
     ruleset: RuleSet,
+    reflection: dict[str, Any] | None = None,
 ) -> tuple[DirectorNotes, list[str]]:
-    """Off-screen planner pass: update hidden notes & decide which clocks (if any) tick.
+    """Off-screen planner pass: reflect on three-state episodes, update notes & tick clocks.
 
     Returns ``(updated_notes, clock_labels_or_ids_to_tick)``.
     """
     active_clocks = [c for c in clocks if not c.completed]
     clock_lines = "\n".join(f"- {c.id}: {c.label} ({c.filled}/{c.segments}, {c.kind})" for c in active_clocks)
+    reflection_block = format_reflection_context(reflection)
     prompt = (
         "You are the hidden Showrunner / Director behind a living tabletop RPG. "
-        "The player just acted. Update your private planning notes so the world feels proactive, "
-        "factions keep scheming off-screen, and foreshadowing lands naturally.\n\n"
+        "Reflect on what has ALREADY been tried (promoted episodes), where the party has been, "
+        "what worked emotionally, and what new move or twist to plant next without repeating beats.\n\n"
         "Return ONLY valid JSON with:\n"
         "{\n"
         '  "active_threads": ["short updated threads (max 5)"],\n'
@@ -413,7 +443,8 @@ async def advance_director_plan(
         f"Tone / Style: {ruleset.voice.prose_style}\n"
         f"Current Arc: {notes.current_arc}\n"
         f"Active Clocks:\n{clock_lines or '(none)'}\n\n"
-        f"Recent Exchanges:\n{recent_history[-1400:]}\n\n"
+        + (f"{reflection_block}\n\n" if reflection_block else "")
+        + f"Recent Exchanges:\n{recent_history[-1400:]}\n\n"
         f"Latest Player Action: {player_input}\n"
         f"Latest DM Narration: {dm_reply[:600]}"
     )

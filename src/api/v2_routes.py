@@ -336,6 +336,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 if should_replan_director(director_notes, intent=intent):
                     try:
                         clocks = load_clocks(db)
+                        reflection = campaign_scope.recall_episodes_for_reflection(limit=8)
                         director_notes, tick_ids = await advance_director_plan(
                             llm_router,
                             notes=director_notes,
@@ -344,6 +345,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                             player_input=body.message,
                             dm_reply=full_reply,
                             ruleset=ruleset,
+                            reflection=reflection,
                         )
                         if tick_ids:
                             changed = False

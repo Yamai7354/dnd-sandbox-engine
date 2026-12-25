@@ -314,7 +314,11 @@ class CampaignMemoryScope:
             print(f"[KGK] record_lore skipped ({exc})")
 
     def recall_recent(self, *, limit: int = 12) -> list[str]:
-        """Return compact text snippets from the campaign's KGK namespace for reranking."""
+        """Return compact text snippets from the campaign's KGK namespace for reranking.
+
+        Includes both legacy ``record_turn`` rows and current three-state episode
+        channel records (skipping superseded ``is_current=False`` perspectives).
+        """
         try:
             all_stmts = getattr(self._kernel.store, "all_statements", None)
             if not callable(all_stmts):
@@ -322,17 +326,69 @@ class CampaignMemoryScope:
             ns_set = set(self.visible_namespaces())
             matching = [s for s in all_stmts() if getattr(s, "namespace", None) in ns_set]
             snippets: list[str] = []
-            for stmt in matching[-limit:]:
+            for stmt in matching[-(limit * 3) :]:
                 props = getattr(stmt, "properties", None) or {}
+                if props.get("channel"):
+                    if props.get("is_current", True) is False:
+                        continue
+                    txt = str(props.get("text", "")).strip()
+                    if txt:
+                        tag = str(props["channel"]).upper()
+                        snippets.append(f"[{tag}] {txt}")
+                    continue
                 dm_sum = props.get("dm_summary")
                 p_in = props.get("player_input")
                 if dm_sum:
                     loc = f"[{props['location']}] " if props.get("location") else ""
                     snippets.append(f"{loc}{p_in} -> {dm_sum}" if p_in else f"{loc}{dm_sum}")
-            return snippets
+            return snippets[-limit:]
         except Exception as exc:
             print(f"[KGK] recall_recent skipped ({exc})")
             return []
+
+    def recall_episodes_for_reflection(self, *, limit: int = 8) -> dict[str, Any]:
+        """Group recent promoted three-state episodes + visited locations for DM reflection.
+
+        Only ``is_current=True`` perspectives are surfaced as active meaning so
+        superseded interpretations stay history without leaking into plans.
+        """
+        try:
+            all_stmts = getattr(self._kernel.store, "all_statements", None)
+            if not callable(all_stmts):
+                return {"visited_locations": [], "episodes": []}
+            ns_set = set(self.visible_namespaces())
+            grouped: dict[str, dict[str, str]] = {}
+            order: list[str] = []
+            visited_locations: list[str] = []
+
+            for stmt in all_stmts():
+                if getattr(stmt, "namespace", None) not in ns_set:
+                    continue
+                props = getattr(stmt, "properties", None) or {}
+                ep_id = str(props.get("episode_id") or "").strip()
+                channel = str(props.get("channel") or "").strip().lower()
+                if not ep_id or channel not in ("content", "experience", "perspective"):
+                    continue
+                if channel == "perspective" and props.get("is_current", True) is False:
+                    continue
+                loc = str(props.get("location") or "").strip()
+                if loc and loc not in visited_locations:
+                    visited_locations.append(loc)
+                if ep_id not in grouped:
+                    grouped[ep_id] = {"episode_id": ep_id, "location": loc}
+                    order.append(ep_id)
+                elif loc and not grouped[ep_id].get("location"):
+                    grouped[ep_id]["location"] = loc
+                grouped[ep_id][channel] = str(props.get("text") or "").strip()
+
+            recent_ids = order[-limit:]
+            return {
+                "visited_locations": visited_locations[-10:],
+                "episodes": [grouped[eid] for eid in recent_ids],
+            }
+        except Exception as exc:
+            print(f"[KGK] recall_episodes_for_reflection skipped ({exc})")
+            return {"visited_locations": [], "episodes": []}
 
 
 class CampaignMemoryHub:

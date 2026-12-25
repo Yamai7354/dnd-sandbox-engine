@@ -44,6 +44,19 @@ def test_wal_mode_enabled_and_record_episode_persists(tmp_path: Path) -> None:
         assert graph.number_of_edges() == 3
         edge_channels = {d.get("properties", {}).get("channel") for _, _, d in graph.edges(data=True)}
         assert edge_channels == {"content", "experience", "perspective"}
+
+        recent = scope.recall_recent(limit=6)
+        assert any("[CONTENT]" in s for s in recent)
+        assert any("[EXPERIENCE]" in s for s in recent)
+        assert any("[PERSPECTIVE]" in s for s in recent)
+
+        refl = scope.recall_episodes_for_reflection(limit=4)
+        assert refl["visited_locations"] == ["Crypt"]
+        assert len(refl["episodes"]) == 1
+        assert refl["episodes"][0]["episode_id"] == ep.episode_id
+        assert refl["episodes"][0]["content"]
+        assert refl["episodes"][0]["experience"]
+        assert refl["episodes"][0]["perspective"]
     finally:
         hub.close()
 
