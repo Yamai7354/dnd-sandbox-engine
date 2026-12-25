@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
+from agent_runtime.contracts import RunContext
+
 from .ai_clients import DecisionClient, EmbeddingClient, RerankClient
+from .dm_context_pipeline import DM_PROVIDER_ORDER, build_dm_context_pipeline
 from .llm_client import ModelRouter
 from .ruleset import RollOutcome, RuleSet, format_rules_for_prompt
 
@@ -82,6 +86,7 @@ class DMPipelineV2:
         self.decision = decision_client or DecisionClient()
         self.embed = embed_client or EmbeddingClient()
         self.rerank = rerank_client or RerankClient()
+        self.context_pipeline = build_dm_context_pipeline()
 
     async def classify_intent(self, player_input: str) -> str:
         """Fast typed intent classification via the local decision server (fallback: ``roleplay``)."""
@@ -141,6 +146,31 @@ class DMPipelineV2:
         parts.append("Narrate what happens next. Acknowledge any recent roll, loot, rest, or state change.")
         return "\n\n".join(parts)
 
+    async def assemble_user_prompt(
+        self,
+        *,
+        state_snapshot: str,
+        recalled_snippets: list[str],
+        history_text: str,
+        player_input: str,
+        intent: str,
+        roll_outcome: RollOutcome | None = None,
+    ) -> str:
+        """Assemble the DM user prompt via MAR's ``ContextPipeline``."""
+        run_ctx = RunContext(
+            run_id=f"dm-{uuid.uuid4().hex[:12]}",
+            metadata={
+                "state_snapshot": state_snapshot,
+                "recalled_snippets": recalled_snippets,
+                "history_text": history_text,
+                "player_input": player_input,
+                "intent": intent,
+                "roll_summary": roll_outcome.summary if roll_outcome is not None else "",
+            },
+        )
+        fragments = await self.context_pipeline.assemble(DM_PROVIDER_ORDER, context=run_ctx)
+        return "\n\n".join(str(f.content) for f in fragments if f.content)
+
     async def stream_turn(
         self,
         *,
@@ -153,7 +183,7 @@ class DMPipelineV2:
         roll_outcome: RollOutcome | None = None,
     ) -> AsyncIterator[str]:
         system_prompt = self.build_system_prompt(ruleset)
-        user_prompt = self.build_user_prompt(
+        user_prompt = await self.assemble_user_prompt(
             state_snapshot=state_snapshot,
             recalled_snippets=recalled_snippets,
             history_text=history_text,

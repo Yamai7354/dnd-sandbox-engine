@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Sliders, Undo2, Download, Plus, Trash2, Sparkles } from 'lucide-react';
 import { SpeakButton } from './VoiceControls';
+import { apiHeaders } from '../apiHeaders';
 
 const fieldStyle = {
   width: '100%',
@@ -67,7 +68,7 @@ export default function RulesPanel() {
   const selectPreset = async (presetId) => {
     const res = await fetch('/api/v2/ruleset', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders(),
       body: JSON.stringify({ preset_id: presetId }),
     });
     if (res.ok) {
@@ -79,7 +80,7 @@ export default function RulesPanel() {
   const saveVoiceField = async (voicePatch) => {
     const res = await fetch('/api/v2/ruleset/patch', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders(),
       body: JSON.stringify({ voice: voicePatch }),
     });
     if (res.ok) {
@@ -93,7 +94,7 @@ export default function RulesPanel() {
     setStatusMsg('Drafting rule tweak…');
     const res = await fetch('/api/v2/ruleset/propose', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders(),
       body: JSON.stringify({ request: patchRequest }),
     });
     if (res.ok) {
@@ -108,7 +109,7 @@ export default function RulesPanel() {
     if (!proposal?.patch) return;
     const res = await fetch('/api/v2/ruleset/patch', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders(),
       body: JSON.stringify(proposal.patch),
     });
     if (res.ok) {
@@ -123,7 +124,7 @@ export default function RulesPanel() {
     if (!newClock.trim()) return;
     const res = await fetch('/api/v2/clocks', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders(),
       body: JSON.stringify({ label: newClock.trim(), segments: 6, kind: 'threat' }),
     });
     if (res.ok) {
@@ -135,7 +136,7 @@ export default function RulesPanel() {
   const tickClock = async (id) => {
     const res = await fetch(`/api/v2/clocks/${id}/tick`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders(),
       body: JSON.stringify({ amount: 1 }),
     });
     if (res.ok) {
@@ -146,13 +147,13 @@ export default function RulesPanel() {
   };
 
   const deleteClock = async (id) => {
-    await fetch(`/api/v2/clocks/${id}`, { method: 'DELETE' });
+    await fetch(`/api/v2/clocks/${id}`, { method: 'DELETE', headers: apiHeaders() });
     loadAll();
   };
 
   const fetchRecap = async () => {
     setStatusMsg('Writing recap…');
-    const res = await fetch('/api/v2/dm/recap', { method: 'POST' });
+    const res = await fetch('/api/v2/dm/recap', { method: 'POST', headers: apiHeaders() });
     if (res.ok) {
       const data = await res.json();
       setRecap(data.recap || '');
@@ -161,7 +162,7 @@ export default function RulesPanel() {
   };
 
   const undoTurn = async () => {
-    const res = await fetch('/api/v2/dm/undo', { method: 'POST' });
+    const res = await fetch('/api/v2/dm/undo', { method: 'POST', headers: apiHeaders() });
     if (res.ok) {
       const data = await res.json();
       setStatusMsg(`Undid: ${data.undone}`);
@@ -172,7 +173,7 @@ export default function RulesPanel() {
   };
 
   const exportCampaign = async () => {
-    const res = await fetch('/api/v2/campaign/export');
+    const res = await fetch('/api/v2/campaign/export', { headers: apiHeaders() });
     if (!res.ok) return;
     const data = await res.json();
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -189,7 +190,7 @@ export default function RulesPanel() {
     setStatusMsg('Pitching Session Zero hooks…');
     const res = await fetch('/api/v2/dm/session-zero', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders(),
       body: JSON.stringify({ world_idea: worldIdea }),
     });
     if (res.ok) {

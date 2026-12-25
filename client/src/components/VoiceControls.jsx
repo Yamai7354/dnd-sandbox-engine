@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { Mic, MicOff, Volume2 } from 'lucide-react';
+import { apiHeaders, getInviteToken } from '../apiHeaders';
 
 export function VoiceMicButton({ onTranscript, disabled = false }) {
   const [recording, setRecording] = useState(false);
@@ -27,7 +28,12 @@ export function VoiceMicButton({ onTranscript, disabled = false }) {
         try {
           const form = new FormData();
           form.append('file', blob, 'speech.webm');
-          const res = await fetch('/api/v2/speech/stt', { method: 'POST', body: form });
+          const token = getInviteToken();
+          const res = await fetch('/api/v2/speech/stt', {
+            method: 'POST',
+            headers: token ? { 'X-DND-Token': token } : {},
+            body: form,
+          });
           if (res.ok) {
             const data = await res.json();
             if (data.text && onTranscript) onTranscript(data.text);
@@ -75,7 +81,7 @@ export function SpeakButton({ text, voiceId, label = 'Listen' }) {
     try {
       const res = await fetch('/api/v2/speech/tts', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify({ text, voice_id: voiceId || undefined }),
       });
       if (!res.ok) return;

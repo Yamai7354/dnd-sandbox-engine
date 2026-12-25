@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, User, Server } from 'lucide-react';
 import { VoiceMicButton, SpeakButton } from './VoiceControls';
+import { apiHeaders } from '../apiHeaders';
 
 const API = '';
 
@@ -48,11 +49,11 @@ export default function ChatPanel() {
     setLoading(true);
 
     try {
-      const genre = localStorage.getItem('dnd_genre') || '';
-      const res = await fetch(`${API}/api/ask/stream`, {
+      const playerId = localStorage.getItem('dnd_player_id') || 'player_1';
+      const res = await fetch(`${API}/api/v2/dm/turn/stream`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: userMsg, location_focus: currentLocation, genre }),
+        headers: apiHeaders(),
+        body: JSON.stringify({ message: userMsg, player_id: playerId }),
       });
 
       if (!res.ok || !res.body) throw new Error('Stream unavailable');
@@ -62,8 +63,7 @@ export default function ChatPanel() {
       let dmContent = '';
       let firstToken = true;
       let buffer = '';
-      let streamDone = false;
-      let streamError = false;
+      let metaRoll = null;
 
       outer: while (true) {
         const { done, value } = await reader.read();
@@ -71,30 +71,39 @@ export default function ChatPanel() {
 
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
-        buffer = lines.pop(); // keep incomplete line for next chunk
+        buffer = lines.pop();
 
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
-          // Parse JSON separately so malformed lines don't mask real events.
           let data;
           try { data = JSON.parse(line.slice(6)); } catch { continue; }
 
-          if (data.error) { streamError = true; break outer; }
-          if (data.done) {
-            if (data.suggestions?.length) setSuggestions(data.suggestions);
-            streamDone = true;
-            break outer; // exit both loops — server is done
+          if (data.type === 'meta' && data.roll) {
+            metaRoll = data.roll.summary;
           }
-          if (data.token) {
-            dmContent += data.token;
+          if (data.type === 'error' || data.error) {
+            const errMsg = data.message || data.error || 'DM request failed.';
+            setMessages(prev => [...prev, { role: 'dm', content: errMsg }]);
+            firstToken = false;
+            break outer;
+          }
+          if (data.type === 'done' || data.done) {
+            const chips = data.suggested_actions || data.suggestions || [];
+            if (chips.length) setSuggestions(chips);
+            break outer;
+          }
+          const tok = data.type === 'token' ? data.text : data.token;
+          if (tok) {
+            dmContent += tok;
+            const entry = { role: 'dm', content: dmContent, roll: metaRoll };
             if (firstToken) {
               firstToken = false;
               setLoading(false);
-              setMessages(prev => [...prev, { role: 'dm', content: dmContent }]);
+              setMessages(prev => [...prev, entry]);
             } else {
               setMessages(prev => {
                 const msgs = [...prev];
-                msgs[msgs.length - 1] = { role: 'dm', content: dmContent };
+                msgs[msgs.length - 1] = entry;
                 return msgs;
               });
             }
