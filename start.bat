@@ -97,6 +97,6 @@ start /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep 5; Star
 
 cd src
 call "%~dp0.venv\Scripts\activate.bat" 2>nul
-python -m uvicorn api.routes:app --host %DND_APP_HOST% --port %DND_APP_PORT%
+python -m uvicorn api.app:app --host %DND_APP_HOST% --port %DND_APP_PORT%
 
 pause

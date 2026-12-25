@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from src.api.routes import app
+from src.api.app import app
 
 
 def test_v2_ruleset_roll_and_clock_flow(monkeypatch):

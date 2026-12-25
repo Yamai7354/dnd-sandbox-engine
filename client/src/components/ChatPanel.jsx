@@ -11,26 +11,9 @@ export default function ChatPanel() {
   ]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [currentLocation, setCurrentLocation] = useState('Locations');
+  const [currentLocation] = useState('Locations');
   const [suggestions, setSuggestions] = useState([]);
   const scrollRef = useRef(null);
-
-  useEffect(() => {
-    const fetchLocation = async () => {
-      try {
-        const res = await fetch(`${API}/api/location`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.current_location && data.current_location !== 'unknown') {
-            setCurrentLocation(`Locations/${data.current_location}`);
-          }
-        }
-      } catch { /* offline */ }
-    };
-    fetchLocation();
-    const interval = setInterval(fetchLocation, 15000);
-    return () => clearInterval(interval);
-  }, []);
 
   useEffect(() => {
     if (scrollRef.current) {
