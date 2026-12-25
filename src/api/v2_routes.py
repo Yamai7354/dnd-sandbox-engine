@@ -48,6 +48,7 @@ from core.ruleset import (
 from core.speech import SpeechService
 from core.story_director import (
     advance_director_plan,
+    compact_old_episodes,
     director_notes_to_edges,
     format_director_notes_for_prompt,
     generate_world_blueprint,
@@ -336,7 +337,19 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                 if should_replan_director(director_notes, intent=intent):
                     try:
                         clocks = load_clocks(db)
-                        reflection = campaign_scope.recall_episodes_for_reflection(limit=8)
+                        all_refl = campaign_scope.recall_episodes_for_reflection(
+                            limit=0,
+                            exclude_episode_ids=set(director_notes.compacted_episode_ids),
+                        )
+                        director_notes, _compacted = await compact_old_episodes(
+                            llm_router,
+                            notes=director_notes,
+                            episodes=all_refl.get("episodes") or [],
+                        )
+                        reflection = {
+                            "visited_locations": all_refl.get("visited_locations") or [],
+                            "episodes": (all_refl.get("episodes") or [])[-8:],
+                        }
                         director_notes, tick_ids = await advance_director_plan(
                             llm_router,
                             notes=director_notes,

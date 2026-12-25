@@ -346,7 +346,12 @@ class CampaignMemoryScope:
             print(f"[KGK] recall_recent skipped ({exc})")
             return []
 
-    def recall_episodes_for_reflection(self, *, limit: int = 8) -> dict[str, Any]:
+    def recall_episodes_for_reflection(
+        self,
+        *,
+        limit: int = 8,
+        exclude_episode_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
         """Group recent promoted three-state episodes + visited locations for DM reflection.
 
         Only ``is_current=True`` perspectives are surfaced as active meaning so
@@ -357,6 +362,7 @@ class CampaignMemoryScope:
             if not callable(all_stmts):
                 return {"visited_locations": [], "episodes": []}
             ns_set = set(self.visible_namespaces())
+            excluded = exclude_episode_ids or set()
             grouped: dict[str, dict[str, str]] = {}
             order: list[str] = []
             visited_locations: list[str] = []
@@ -374,6 +380,8 @@ class CampaignMemoryScope:
                 loc = str(props.get("location") or "").strip()
                 if loc and loc not in visited_locations:
                     visited_locations.append(loc)
+                if ep_id in excluded:
+                    continue
                 if ep_id not in grouped:
                     grouped[ep_id] = {"episode_id": ep_id, "location": loc}
                     order.append(ep_id)
@@ -381,7 +389,7 @@ class CampaignMemoryScope:
                     grouped[ep_id]["location"] = loc
                 grouped[ep_id][channel] = str(props.get("text") or "").strip()
 
-            recent_ids = order[-limit:]
+            recent_ids = order[-limit:] if limit > 0 else order
             return {
                 "visited_locations": visited_locations[-10:],
                 "episodes": [grouped[eid] for eid in recent_ids],

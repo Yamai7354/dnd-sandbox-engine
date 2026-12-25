@@ -108,6 +108,9 @@ class DirectorNotes(BaseModel):
     foreshadowing: list[str] = Field(default_factory=list)
     next_beats: list[str] = Field(default_factory=list)
     secret_twists: list[str] = Field(default_factory=list)
+    chapter_summaries: list[str] = Field(default_factory=list)
+    campaign_arc_recap: str = ""
+    compacted_episode_ids: list[str] = Field(default_factory=list)
     turn_counter: int = 0
     last_planned_turn: int = 0
 
@@ -179,6 +182,13 @@ def format_director_notes_for_prompt(notes: DirectorNotes | None) -> str:
                 f"- [{q.kind.upper()}] {q.title} ({q.status}): {q.summary} | stakes={q.stakes}"
                 for q in notes.quests[:5]
             )
+        )
+    if notes.campaign_arc_recap:
+        lines.append(f"Earlier Campaign Recap:\n{notes.campaign_arc_recap}")
+    if notes.chapter_summaries:
+        lines.append(
+            "Chapter Digests (older compacted episodes):\n"
+            + "\n".join(f"- Ch.{i + 1}: {s}" for i, s in enumerate(notes.chapter_summaries[-12:]))
         )
     if notes.active_threads:
         lines.append("Active Threads:\n" + "\n".join(f"- {t}" for t in notes.active_threads[:5]))
@@ -471,3 +481,64 @@ async def advance_director_plan(
     notes.last_planned_turn = notes.turn_counter
     tick_ids = [str(x).strip() for x in (data.get("tick_clock_ids") or []) if str(x).strip()][:2]
     return notes, tick_ids
+
+
+async def compact_old_episodes(
+    llm_router: ModelRouter,
+    *,
+    notes: DirectorNotes,
+    episodes: list[dict[str, Any]],
+    keep_recent: int = 6,
+    min_batch: int = 4,
+    max_chapters: int = 12,
+) -> tuple[DirectorNotes, bool]:
+    """Non-destructively roll older promoted episodes into bounded chapter digests.
+
+    Raw episodes stay untouched in ``kgk.db`` as permanent history; only the
+    Director's active context compacts so 500-turn campaigns stay sharp.
+    """
+    compacted_set = set(notes.compacted_episode_ids)
+    older = episodes[:-keep_recent] if keep_recent > 0 else episodes
+    candidates = [
+        ep
+        for ep in older
+        if ep.get("episode_id") and ep["episode_id"] not in compacted_set
+    ]
+    if len(candidates) < max(1, min_batch):
+        return notes, False
+
+    batch = candidates[:10]
+    ep_lines = []
+    for ep in batch:
+        loc = f"[{ep['location']}] " if ep.get("location") else ""
+        parts = [f"CONTENT={ep.get('content', '')}"]
+        if ep.get("perspective"):
+            parts.append(f"MEANING={ep['perspective']}")
+        ep_lines.append(f"- {loc}" + " | ".join(parts))
+
+    prompt = (
+        "Summarize these completed tabletop RPG episodes into ONE tight chapter digest "
+        "(2–4 crisp sentences). Preserve key names, locations, promises, betrayals, loot, "
+        "and unresolved hooks. No bullet list, no preamble.\n\n"
+        + "\n".join(ep_lines)
+    )
+    digest = (
+        await llm_router.generate_text(
+            prompt,
+            task_type="helper",
+            system_prompt="You are a concise campaign chronicler.",
+        )
+    ).strip()
+    if not digest:
+        return notes, False
+
+    notes.chapter_summaries.append(" ".join(digest.split())[:600])
+    notes.compacted_episode_ids.extend(ep["episode_id"] for ep in batch)
+
+    # Keep total chapter digests strictly bounded forever
+    while len(notes.chapter_summaries) > max_chapters:
+        oldest = notes.chapter_summaries.pop(0)
+        combined = f"{notes.campaign_arc_recap} {oldest}".strip()
+        notes.campaign_arc_recap = combined[-1200:]
+
+    return notes, True

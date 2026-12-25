@@ -20,6 +20,7 @@ from core.story_director import (
     StoryNPC,
     StoryQuest,
     advance_director_plan,
+    compact_old_episodes,
     director_notes_to_edges,
     format_director_notes_for_prompt,
     generate_world_blueprint,
@@ -133,3 +134,36 @@ async def test_mar_context_pipeline_includes_director_notes() -> None:
     assert "Active Player ID" in contents
     assert "DIRECTOR'S NOTEBOOK (PRIVATE)" in contents
     assert "Stop the cult." in contents
+
+
+@pytest.mark.asyncio
+async def test_compact_old_episodes_preserves_recent_and_bounds_chapters() -> None:
+    episodes = [
+        {"episode_id": f"ep:{i}", "location": f"Room {i}", "content": f"Event {i}", "perspective": f"Meaning {i}"}
+        for i in range(10)
+    ]
+    notes = DirectorNotes()
+    notes, did_compact = await compact_old_episodes(
+        _StubRouter("The party cleared Rooms 0 through 3 and uncovered the brass seal."),
+        notes=notes,
+        episodes=episodes,
+        keep_recent=6,
+        min_batch=4,
+        max_chapters=2,
+    )
+    assert did_compact is True
+    assert notes.compacted_episode_ids == ["ep:0", "ep:1", "ep:2", "ep:3"]
+    assert len(notes.chapter_summaries) == 1
+    assert "brass seal" in format_director_notes_for_prompt(notes)
+
+    # Re-running with the same episodes must NOT double-compact
+    notes, did_again = await compact_old_episodes(
+        _StubRouter("Should not be called"),
+        notes=notes,
+        episodes=episodes,
+        keep_recent=6,
+        min_batch=4,
+        max_chapters=2,
+    )
+    assert did_again is False
+
