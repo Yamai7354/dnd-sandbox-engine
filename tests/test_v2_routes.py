@@ -3,7 +3,8 @@ from fastapi.testclient import TestClient
 from src.api.routes import app
 
 
-def test_v2_ruleset_roll_and_clock_flow():
+def test_v2_ruleset_roll_and_clock_flow(monkeypatch):
+    monkeypatch.delenv("DND_INVITE_TOKEN", raising=False)
     client = TestClient(app)
 
     presets = client.get("/api/v2/rulesets/presets")
