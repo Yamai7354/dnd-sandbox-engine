@@ -110,3 +110,23 @@ uv run --no-sync python scripts/seed_kg.py --dry-run
 Raw datasets under `docs/datasets/*.csv`, `docs/datasets/*.tsv`, and
 `docs/datasets/srd/` are gitignored. `over_one_mil_chars.csv` (1.2M rows,
 289 MB) is intentionally **not** loaded into KGK or Qdrant.
+
+## Dataset Compatibility
+
+All default seeded datasets use **D&D 5e (2014 SRD-compatible) mechanics**, so
+monsters, weapons, armor, spells, skills, conditions, classes, races, feats,
+and backgrounds share the same core math (AC, HP, CR, damage dice, ability
+scores, DCs):
+
+| Source | Role | Setting-Agnostic? |
+| :--- | :--- | :---: |
+| `aidedd_blocks2.csv` | Monsters (762) | Yes |
+| `roll_20_items.csv` + `dndbeyond_equips.csv` | Equipment, weapons, armor, magic items, gold prices | Yes |
+| `dnd_chars_unique.tsv` | Sampled character/NPC archetypes (default 25; PII cols stripped) | Yes |
+| `5e-bits/5e-database` (`src/2014/en`) | Spells, skills, conditions, classes, races | Yes |
+| Open5e v2 (`feats`, `backgrounds`) | Feats & backgrounds (`--include-third-party` gates `a5e`/`tob*`) | Yes |
+
+Because these datasets are **setting-agnostic**, they do not force Forgotten
+Realms or any pre-baked lore. The [`Story Director`](story-director.md) creates
+the world, factions, NPCs, secrets, and quests tailored to each campaign while
+pulling real mechanics from `dnd:catalog`.

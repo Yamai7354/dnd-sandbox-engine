@@ -1,113 +1,72 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Reference guide for working in `e:\ai\dnd`.
 
 ## Project Overview
 
-AI-driven D&D sandbox engine. FastAPI backend (`src/`) serves a React frontend (`client/`). LLMs run locally via LM Studio (OpenAI-compatible API). Neo4j stores the world knowledge graph. SQLite (via SQLAlchemy) persists game state. An optional Memory Graph Library (MGL) at port 8080 provides episodic memory via vector search.
+AI-driven, mobile-first D&D sandbox engine designed for solo or small-group play
+(max 3 players). FastAPI backend (`src/api/app.py` + `src/api/v2_routes.py`)
+serves a slim 3-tab React 19 + Vite PWA (`client/`: **Play** / **Rules** /
+**Dice**).
 
-## Running the Project
+- **Knowledge Graph:** `knowledge-graph-kernel` (`../kgk`) + NetworkX projection,
+  stored per-campaign in `data/campaigns/<id>/kgk.db` and `graph.json`.
+  `src/core/memory/hub.py` is the **only** file allowed to hold a bare
+  `KnowledgeGraphKernel`.
+- **Context Assembly:** `agent-runtime` (`../mar`) `ContextPipeline` in
+  `src/core/dm_context_pipeline.py` with 5 ordered providers:
+  `campaign_state`, `director_notes`, `recalled_memory`, `recent_history`,
+  `player_turn`.
+- **Vector Store:** Shared Qdrant server on `:6335` (`qdrant-client==1.19.1`),
+  strictly isolated in `dnd_kgk_768` (768-d for `google/embeddinggemma-2`).
+  `assert_safe_collection_name()` refuses `kgk_*`, `ape*`, `char:*`, `world:*`,
+  or any collection not starting with `dnd_`.
+- **No Neo4j, no Docker required, no LM Studio, no MGL `:8080`, no Obsidian vault.**
 
-**Full startup (recommended):** `start.bat` from the repo root. It handles Docker/Neo4j, prompts for LM Studio readiness, builds the frontend, starts MGL, and launches the FastAPI server at `http://localhost:8000`.
-- `start.bat` **always** rebuilds the frontend (`npm run build`, ~300ms) — do not add "build only if dist missing" guards.
-- To check if the server is already running: `netstat -ano | findstr ":8000"` — the LISTENING row's rightmost column is the uvicorn PID. Uvicorn survives terminal/console close.
+## Running & Tooling
 
-**Backend only (dev):**
-```
-cd src
-..\.venv\Scripts\activate
-python -m uvicorn api.routes:app --host 0.0.0.0 --port 8000 --reload
-```
-Note: `routes.py` loads `.env` at module level so it works whether invoked via `main.py` or `uvicorn` directly.
+- **Python:** managed with `uv` on Python 3.13 (`uv run --no-sync ...`).
+- **Start script:** `start.bat` (builds `client/dist/`, runs read-only checks
+  on `:8090`, `:8801`, `:8804`, `:6335`, launches `api.app:app` on port `8001`
+  — CRS uses `:8000`, leave it untouched).
+- **Tests:** `uv run --no-sync pytest tests -q`
+- **Frontend build:** `cd client && npm run build`
 
-**Frontend dev server (hot reload):**
-```
-cd client
-npm install   # first time only
-npm run dev   # Vite dev server, proxied to :8000
-```
+## Shared Inference & Env
 
-**Frontend production build:**
-```
-cd client && npm run build
-```
-FastAPI serves `client/dist/` as static files at the root.
+Configured in `.env` (see `.env.example`; never print secrets):
+- **LLM (cloud):** OpenRouter Alibaba BYOK (`VOICE_MODEL` & `HELPER_MODEL`),
+  with per-world `dm_voice_model` override in `RuleSet.voice`.
+- **Local Decision:** `http://127.0.0.1:8090` (`d3-flash-Artemis`) — parallel
+  turn gates (`intent`, `needs_roll`, `difficulty`, `scene_mood`).
+- **Local Embeddings:** `http://127.0.0.1:8801/v1` (`google/embeddinggemma-2`).
+- **Local Reranker:** `http://127.0.0.1:8804/v1` (`bge-reranker-v2-m3`).
+- **Speech (ElevenLabs):** **OFF by default** (`SPEECH_ENABLED=false`);
+  supports per-world `dm_tts_model` override.
+- **Auth:** Optional single `DND_INVITE_TOKEN` (`?token=` / `X-DND-Token`) for
+  public tunnel access.
 
-**Frontend lint:**
-```
-cd client && npm run lint
-```
+## Key Modules & Docs
 
-**Neo4j:** `docker compose -f src/docker-compose.yml up -d`
-- Browser UI: `http://localhost:7474`
-- Default auth: username `neo4j`, password `memorygraphdev`
+- `docs/kg-contracts.md` — Hub-and-spoke topology, `dnd:` namespace rules,
+  dataset compatibility, and `--include-third-party` ruleset switch.
+- `docs/story-director.md` — Session Zero Genesis Pass + gated off-screen
+  planning loop (`src/core/story_director.py`).
+- `src/core/memory/hub.py` — `CampaignMemoryHub` & isolation guards.
+- `src/core/memory/contracts.py` — `NodeType`, `RelationType`, source gates.
+- `src/core/ruleset.py` — Declarative `RuleSet`, 5 presets, server-side
+  `roll_check()`, natural-language rule patches.
+- `src/core/campaign_state.py` — `DynamicClock`, undo snapshots, live state
+  snapshot.
+- `src/core/lorebook.py` — Dynamic World Lorebook + semantic recall via `:8804`.
+- `scripts/seed_kg.py` — Idempotent catalog seeder (`--fetch-srd`,
+  `--include-third-party`, `--archetypes`, `--dry-run`).
 
-## Environment
+## Constraints
 
-Copy `.env.example` → `.env` and fill in:
-- `LM_STUDIO_STORY_URL` / `LM_STUDIO_LOGIC_URL` — LM Studio endpoints
-- `STORY_MODEL` / `LOGIC_MODEL` — exact model names from LM Studio
-- `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` — default password is `memorygraphdev`
-- `MGL_URL` — optional episodic memory service (port 8080); all calls fail silently if absent
-- `OBSIDIAN_VAULT_PATH` — path to the `dnd_vault/` Obsidian vault
-- `DISCORD_BOT_TOKEN` — optional; Discord bot starts in `main.py` only if set
-
-## Architecture
-
-### Backend (`src/`)
-
-**Entry point:** `src/main.py` — starts FastAPI + optional Discord bot via `asyncio.gather`.
-
-**API:** `src/api/routes.py` — single file with all endpoints. All singletons (LLM router, Neo4j driver, engines) are instantiated at module level on startup. Key pattern: engines loaded from SQLite at boot, mutations saved back on every write.
-
-**LLM Routing** (`src/core/llm_client.py`): `ModelRouter` routes requests to two LM Studio endpoints — `story` tasks (temp 0.8) go to the story model; `logic` tasks (temp 0.3) go to the logic model. Profile can be hot-swapped via `POST /api/dev/llm/switch` without restart. The call log ring buffer (200 entries) is exposed via `GET /api/dev/logs`.
-
-**Dev API endpoints** (`/api/dev/*`): `GET /api/dev/llm` (router status), `POST /api/dev/llm/switch` (hot-swap profile), `POST /api/dev/llm/model` (set story or logic model), `POST /api/dev/llm/test` (ping LM Studio), `GET /api/dev/logs` (LLM call log, newest first), `GET /api/dev/errors` (failed calls only), `GET /api/dev/services` (health-check all services), `GET /api/dev/processes` (relevant OS processes), `GET /api/dev/models` (models currently loaded in LM Studio).
-
-**DM Engine** (`src/core/dm_engine.py`): `DungeonMaster` runs the full DM pipeline: retrieve MGL episodic memory → build context from vault/Neo4j → inject personality → stream response. Falls back to Neo4j graph scan if MGL is unavailable.
-
-**MGL Integration:** After each `/api/ask`, a fire-and-forget task posts to MGL `/ingest/chat` then `/pipeline/episode`. The MGL namespace `dnd_world_state` must exist before first use: `POST http://localhost:8080/namespaces` with `{"id": "dnd_world_state", "kind": "project"}`.
-
-**World State** (`src/core/world_state/`): `WorldStateManager` and `WorldQueryAPI` use Cypher directly against Neo4j (no MGL layer for graph writes). All callers receive `{"properties": {...}}` shaped dicts from query results.
-
-**Persistence** (`src/core/game_persistence.py`): All game state (inventory, journal, gold, character, story arcs, combat, campaign slots) is saved to the SQLite `CampaignState` key-value table. Engines are rehydrated from SQLite on every startup.
-
-**Generators** (`src/generators/`): `CharacterGenerator`, `NPCGenerator`, `MonsterGenerator`, `StoryGenerator`, `FactionGenerator`, `ItemGenerator`, `QuestGenerator` — all inherit from `BaseGenerator(vault, llm_router, state_manager)` and generate via LLM then optionally persist to Neo4j. Also: `ImageGenerator` (ComfyUI, `image_gen.py`) and `MapGenerator` (`map_gen.py`).
-
-**Interview Engine** (`src/core/interview.py`): Step-by-step guided character creation via `/api/interview/start`, `/api/interview/answer`, `/api/interview/status/{id}`.
-
-**Combat Engine** (`src/core/combat/engine.py`): `CombatEngine` handles initiative, attack resolution, enemy AI turns (via logic model), XP/leveling, spell slots, loot drops, and faction kill consequences.
-
-**Mechanics** (`src/core/mechanics/`): dice, economy, inventory, journal, navigation, skill_checks — each a singleton instantiated at module level in `routes.py`.
-
-**DM Prompts** (`src/core/dm_prompts.py`): `DM_SYSTEM_HEADER`, `DM_CORE_PROMPT`, `GENRE_CONTEXTS`, `GENRE_THEME_BOUNDARIES` — edit here to tune DM personality or add genres.
-
-**NPC Memory** (`src/core/npc_memory.py`): per-NPC MGL namespaces (`npc_{npc_id}`) created on demand; called on every `/api/ask` for the active NPC.
-
-**World State schema** (`src/core/world_state/schema.py`): `EntityType` enum drives `create_entity_id()` — prefixes: `WLD-` world, `STL-` settlement, `NPC-` NPC, `FRC-` faction, `ITM-` item, `QST-` quest. Always use this function, never hand-craft IDs.
-
-### Frontend (`client/`)
-
-React 19 + Vite. No state management library — component-local state + `fetch` against the FastAPI backend. All API calls target `http://localhost:8000` (or relative paths in production).
-
-`client/src/App.jsx` is the main entry. The UI is a multi-panel layout: `ChatPanel` (DM conversation), `CharacterHUD`, `CombatPanel`, `InventoryPanel`, `JournalPanel`, `TravelPanel`, `ReputationPanel`, `StoryTracker`, `WorldStatus`, `NPCPanel`, `QuestPanel`, `CampaignManager`, `WorldBuilder`, `OnboardingModal` (first-launch tutorial, localStorage-gated), `DevPanel` (Ctrl+Shift+D — 7-tab dev console: Router, Processes, Services, All Calls, Story LLM, Logic LLM, Errors).
-
-### World Data (`dnd_vault/`)
-
-Obsidian vault used as the RAG source for DM context. `VaultManager` (`src/core/vault.py`) reads markdown files. The vault path is configured via `OBSIDIAN_VAULT_PATH`. Structure: `Characters/`, `Factions/`, `NPCs/`, `Worlds/`, `Notes/`, `Missions/`, `Map Generator/`.
-
-## Testing
-
-```bash
-pytest tests/                          # unit tests (no external deps)
-pytest tests/ -m "not integration"    # exclude integration tests
-pytest tests/ -m integration          # requires live Neo4j + LM Studio
-```
-`asyncio_mode = auto` in pytest.ini — all async tests run without decorator. Integration tests will hang/fail if Neo4j or LM Studio is not reachable.
-
-## Key Constraints
-
-- **No `src/web/`** — that TypeScript prototype was deleted. The canonical frontend is `client/`.
-- Neo4j Bolt 5 always requires an AUTH message even when `NEO4J_AUTH=none` — always pass credentials explicitly; no-auth servers accept any credentials.
-- `routes.py` must load `.env` at module level (it does) because uvicorn skips `main.py`.
-- MGL calls are always fire-and-forget and never block the game loop; all MGL errors are caught and printed, not raised.
+- Do not modify sibling repos (`E:\ai\crs`, `E:\ai\mar`, `E:\ai\kgk`).
+- Never overwrite CRS Qdrant collections (`kgk_*`).
+- Raw datasets under `docs/datasets/*.csv`, `docs/datasets/*.tsv`, and
+  `docs/datasets/srd/` stay gitignored (do not load 1.2M-row
+  `over_one_mil_chars.csv` into KGK or Qdrant).
+- Keep ElevenLabs speech off by default unless `SPEECH_ENABLED=true`.
