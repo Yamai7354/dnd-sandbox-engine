@@ -230,6 +230,7 @@ class ModelRouter:
         task_type: str = "story",
         system_prompt: str = "You are a D&D Assistant.",
         model_override: str | None = None,
+        max_tokens: int | None = None,
     ):
         """Yields tokens for real-time streaming.
 
@@ -270,6 +271,8 @@ class ModelRouter:
             }
             if extra:
                 kwargs["extra_body"] = extra
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
             stream = await client.chat.completions.create(**kwargs)
             async for chunk in stream:
                 content = chunk.choices[0].delta.content

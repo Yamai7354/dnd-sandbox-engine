@@ -506,11 +506,15 @@ class DMPipelineV2:
             roll_outcome=roll_outcome,
             director_notes=director_notes,
         )
+        import os
+
+        story_max_tokens = int(os.getenv("DND_STORY_MAX_TOKENS", "260") or 260)
         async for token in self.llm.generate_text_stream(
             user_prompt,
             task_type="story",
             system_prompt=system_prompt,
             model_override=ruleset.voice.dm_voice_model.strip() or None,
+            max_tokens=story_max_tokens,
         ):
             yield token
 
