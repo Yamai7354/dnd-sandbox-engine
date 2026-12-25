@@ -44,6 +44,58 @@ export default function RulesPanel() {
   const [loreKeywords, setLoreKeywords] = useState('');
   const [loreContent, setLoreContent] = useState('');
   const [lorePinned, setLorePinned] = useState(false);
+  const [genConcept, setGenConcept] = useState('');
+  const [genStyle, setGenStyle] = useState('');
+  const [genResult, setGenResult] = useState(null);
+  const [genBusy, setGenBusy] = useState(false);
+  const [directorNotes, setDirectorNotes] = useState(null);
+  const [showDirector, setShowDirector] = useState(false);
+  const [diag, setDiag] = useState(null);
+  const [showDiag, setShowDiag] = useState(false);
+
+  const loadDiagnostics = async () => {
+    try {
+      const res = await fetch('/api/v2/diagnostics', { headers: apiHeaders() });
+      if (res.ok) setDiag(await res.json());
+      else setStatusMsg(`Diagnostics failed (${res.status}).`);
+    } catch {
+      setStatusMsg('Could not reach /api/v2/diagnostics.');
+    }
+  };
+
+  const loadDirector = async () => {
+    try {
+      const res = await fetch('/api/v2/dm/director', { headers: apiHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setDirectorNotes(data.notes || null);
+      }
+    } catch {
+      setStatusMsg('Could not load Director notes.');
+    }
+  };
+
+  const runWorldGenerator = async () => {
+    if (!genConcept.trim() || genBusy) return;
+    setGenBusy(true);
+    setStatusMsg('Generating bespoke world, ruleset, lore & clocks…');
+    try {
+      const res = await fetch('/api/v2/world/generate', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ concept: genConcept.trim(), style: genStyle.trim(), apply_ruleset: true }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setGenResult(data);
+      setStatusMsg(`World "${data.name}" generated and active!`);
+      await loadAll();
+    } catch (err) {
+      setStatusMsg(`World generation failed (${err.message}).`);
+    } finally {
+      setGenBusy(false);
+    }
+  };
 
   const loadAll = async () => {
     try {
@@ -445,6 +497,99 @@ export default function RulesPanel() {
                 <div><strong>{h.name}</strong>: {h.pitch}</div>
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+      {/* Genre-Agnostic World Generator */}
+      <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', fontWeight: 600 }}>World Generator (Any Genre)</div>
+        <input
+          value={genConcept}
+          onChange={(e) => setGenConcept(e.target.value)}
+          placeholder="Concept (e.g. drifting space station mystery)…"
+          style={fieldStyle}
+        />
+        <input
+          value={genStyle}
+          onChange={(e) => setGenStyle(e.target.value)}
+          placeholder="Tone / style (optional, e.g. tense, noir, cozy)"
+          style={fieldStyle}
+        />
+        <button type="button" onClick={runWorldGenerator} disabled={genBusy || !genConcept.trim()} style={btnStyle('rgba(16,185,129,0.22)')}>
+          <Sparkles size={13} /> {genBusy ? 'Building World…' : 'Generate World & Rules'}
+        </button>
+        {genResult && (
+          <div style={{ fontSize: '0.74rem', background: 'rgba(255,255,255,0.04)', padding: '8px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+            <strong>{genResult.name} ({genResult.genre})</strong>
+            <span style={{ color: 'var(--text-secondary)' }}>{genResult.tagline}</span>
+            <span>Start: <strong>{genResult.starting_location}</strong> · Clocks: {genResult.clocks?.length || 0} · Lore: {genResult.lore_count || 0}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Director's Notebook (Spoiler-Protected) */}
+      <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        <button
+          type="button"
+          onClick={() => {
+            const next = !showDirector;
+            setShowDirector(next);
+            if (next) loadDirector();
+          }}
+          style={btnStyle('rgba(255,255,255,0.06)')}
+        >
+          {showDirector ? 'Hide Director Notebook' : "Peek Director's Notebook (Spoilers)"}
+        </button>
+        {showDirector && (
+          <div style={{ fontSize: '0.74rem', background: 'rgba(255,255,255,0.03)', padding: '8px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            {!directorNotes ? (
+              <span style={{ color: 'var(--text-secondary)' }}>No world generated yet. Click Start Story or Generate World.</span>
+            ) : (
+              <>
+                <div><strong>Arc:</strong> {directorNotes.current_arc || directorNotes.premise}</div>
+                <div style={{ color: 'var(--text-secondary)' }}>Turn {directorNotes.turn_counter} · Last planned: {directorNotes.last_planned_turn} · Chapters: {directorNotes.chapter_summaries?.length || 0}</div>
+                {directorNotes.active_threads?.length > 0 && <div><strong>Threads:</strong> {directorNotes.active_threads.join(' · ')}</div>}
+                {directorNotes.chapter_summaries?.length > 0 && (
+                  <div><strong>Chapters:</strong> {directorNotes.chapter_summaries[directorNotes.chapter_summaries.length - 1]}</div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Diagnostics */}
+      <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        <div style={{ display: 'flex', gap: '6px' }}>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showDiag;
+              setShowDiag(next);
+              if (next) loadDiagnostics();
+            }}
+            style={btnStyle('rgba(255,255,255,0.06)')}
+          >
+            {showDiag ? 'Hide Diagnostics' : 'Diagnostics'}
+          </button>
+          {showDiag && (
+            <button type="button" onClick={loadDiagnostics} style={btnStyle()}>Refresh</button>
+          )}
+        </div>
+        {showDiag && diag && (
+          <div style={{ fontSize: '0.72rem', background: 'rgba(255,255,255,0.03)', padding: '8px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              {Object.entries(diag.services || {}).map(([name, info]) => (
+                <span key={name} style={{ color: info.ok ? '#34d399' : '#f87171' }}>
+                  {info.ok ? '●' : '○'} {name}
+                </span>
+              ))}
+            </div>
+            <div>KG: <strong>{diag.kg?.entities}</strong> nodes / <strong>{diag.kg?.statements}</strong> edges ({diag.kg?.kgk_db_mb} MB, {diag.kg?.journal_mode})</div>
+            <div>Qdrant: <code>{diag.kg?.collection}</code> · Speech: {diag.speech?.enabled ? 'ON' : 'OFF'}</div>
+            <div>Director: turn {diag.director?.turn_counter} · loc: <strong>{diag.director?.current_location}</strong> · ch: {diag.director?.chapters}</div>
+            <div>Ruleset: {diag.counts?.active_ruleset} · Clocks: {diag.counts?.clocks} · Lore: {diag.counts?.lore_entries}</div>
           </div>
         )}
       </div>

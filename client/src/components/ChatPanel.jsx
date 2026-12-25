@@ -11,7 +11,7 @@ export default function ChatPanel() {
   ]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [currentLocation] = useState('Locations');
+  const [currentLocation, setCurrentLocation] = useState('');
   const [suggestions, setSuggestions] = useState([]);
   const scrollRef = useRef(null);
 
@@ -73,6 +73,20 @@ export default function ChatPanel() {
           if (data.type === 'done' || data.done) {
             const chips = data.suggested_actions || data.suggestions || [];
             if (chips.length) setSuggestions(chips);
+            if (data.location) setCurrentLocation(data.location);
+            const badges = [];
+            if (metaRoll) badges.push(`🎲 ${metaRoll}`);
+            if (data.location) badges.push(`📍 ${data.location}`);
+            if (data.clocks_ticked?.length) badges.push(`⏳ ${data.clocks_ticked.length} clock`);
+            if (data.memory_promoted) badges.push(`🧠 Saved (${data.memory_reason || 'episode'})`);
+            if (data.director_updated) badges.push('📋 Plot updated');
+            if (badges.length) {
+              setMessages(prev => {
+                const msgs = [...prev];
+                if (msgs.length) msgs[msgs.length - 1] = { ...msgs[msgs.length - 1], badges };
+                return msgs;
+              });
+            }
             break outer;
           }
           const tok = data.type === 'token' ? data.text : data.token;
@@ -134,6 +148,7 @@ export default function ChatPanel() {
       }
       const data = await res.json();
       setMessages([{ role: 'dm', content: data.text }]);
+      if (data.starting_location) setCurrentLocation(data.starting_location);
       if (data.suggested_actions?.length) setSuggestions(data.suggested_actions);
     } catch (err) {
       setMessages(prev => [...prev, { role: 'dm', content: `Could not launch the opening scene (${err.message || 'connection failed'}).` }]);
@@ -145,7 +160,14 @@ export default function ChatPanel() {
   return (
     <div className="glass-panel chat-container">
       <div className="app-header">
-        <h1 style={{ fontSize: 'clamp(1.1rem, 4.5vw, 1.5rem)', whiteSpace: 'nowrap' }}>Dungeon Master</h1>
+        <h1 style={{ fontSize: 'clamp(1.1rem, 4.5vw, 1.5rem)', whiteSpace: 'nowrap' }}>
+          Dungeon Master
+          {currentLocation && (
+            <span style={{ display: 'block', fontSize: '0.68rem', fontWeight: 500, color: 'var(--text-secondary)', marginTop: '1px' }}>
+              📍 {currentLocation}
+            </span>
+          )}
+        </h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
           <button
             type="button"
@@ -181,6 +203,15 @@ export default function ChatPanel() {
               {msg.role === 'dm' && msg.content && <SpeakButton text={msg.content} label="Listen" />}
             </div>
             <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
+            {msg.badges?.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
+                {msg.badges.map((b, bi) => (
+                  <span key={bi} style={{ fontSize: '0.66rem', padding: '2px 6px', borderRadius: '999px', background: 'rgba(255,255,255,0.06)', color: 'var(--text-secondary)' }}>
+                    {b}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         ))}
         {loading && (

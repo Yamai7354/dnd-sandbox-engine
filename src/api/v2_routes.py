@@ -487,6 +487,97 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         notes = load_director_notes(db)
         return {"notes": notes.model_dump() if notes else None}
 
+    @router.get("/diagnostics")
+    async def get_diagnostics(request: Request):
+        """Read-only diagnostic snapshot of services, KGK/NetworkX, Director, and LLM routing."""
+        import sqlite3
+        import httpx
+
+        _check_invite_token(request)
+        rs = _get_ruleset()
+        notes = load_director_notes(db)
+        _, current_loc = _load_player()
+        clocks = load_clocks(db)
+        lore = load_lore_entries(db)
+
+        async def _probe(url: str) -> dict[str, Any]:
+            try:
+                async with httpx.AsyncClient(timeout=1.2) as client:
+                    resp = await client.get(url)
+                    return {"url": url, "ok": resp.status_code < 500, "status": resp.status_code}
+            except Exception as exc:
+                return {"url": url, "ok": False, "error": type(exc).__name__}
+
+        import asyncio
+
+        qdrant_url = os.getenv("QDRANT_URL", "http://127.0.0.1:6335").rstrip("/")
+        dec_url = os.getenv("DECIDE_URL", "http://127.0.0.1:8090").rstrip("/")
+        emb_url = os.getenv("EMBED_URL", "http://127.0.0.1:8801/v1").rstrip("/")
+        rrk_url = os.getenv("RERANK_URL", "http://127.0.0.1:8804/v1").rstrip("/")
+        dec_s, emb_s, rrk_s, qdr_s = await asyncio.gather(
+            _probe(f"{dec_url}/health"),
+            _probe(f"{emb_url}/models"),
+            _probe(f"{rrk_url}/models"),
+            _probe(f"{qdrant_url}/collections"),
+        )
+
+        kg_info: dict[str, Any] = {
+            "kgk_db_exists": memory_hub.kgk_db_path.exists(),
+            "kgk_db_mb": round(memory_hub.kgk_db_path.stat().st_size / 1e6, 2) if memory_hub.kgk_db_path.exists() else 0.0,
+            "graph_json_mb": round(memory_hub.graph_path.stat().st_size / 1e6, 2) if memory_hub.graph_path.exists() else 0.0,
+            "journal_mode": "unknown",
+            "entities": 0,
+            "statements": 0,
+            "collection": memory_hub.collection_name,
+        }
+        if memory_hub.kgk_db_path.exists():
+            try:
+                conn = sqlite3.connect(f"file:{memory_hub.kgk_db_path}?mode=ro", uri=True)
+                kg_info["journal_mode"] = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+                kg_info["entities"] = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
+                kg_info["statements"] = int(conn.execute("SELECT COUNT(*) FROM statements").fetchone()[0])
+                conn.close()
+            except Exception as exc:
+                kg_info["error"] = str(exc)
+
+        return {
+            "ok": True,
+            "version": "2.0.0",
+            "port": int(os.getenv("DND_APP_PORT", "8001")),
+            "campaign_id": memory_hub.campaign_id,
+            "world_id": campaign_scope.world_id,
+            "llm": {
+                **llm_router.status(),
+                "dm_voice_model_override": rs.voice.dm_voice_model,
+            },
+            "speech": {
+                "enabled": speech.enabled,
+                "configured": speech.configured,
+                "tts_model": speech.tts_model,
+            },
+            "services": {
+                "decision": dec_s,
+                "embeddings": emb_s,
+                "reranker": rrk_s,
+                "qdrant": qdr_s,
+            },
+            "kg": kg_info,
+            "director": {
+                "initialized": notes is not None,
+                "turn_counter": notes.turn_counter if notes else 0,
+                "last_planned_turn": notes.last_planned_turn if notes else 0,
+                "chapters": len(notes.chapter_summaries) if notes else 0,
+                "compacted_episodes": len(notes.compacted_episode_ids) if notes else 0,
+                "starting_location": notes.starting_location if notes else "",
+                "current_location": current_loc,
+            },
+            "counts": {
+                "clocks": len(clocks),
+                "lore_entries": len(lore),
+                "active_ruleset": rs.id,
+            },
+        }
+
     @router.post("/dm/start")
     async def dm_start_story(body: StartStoryBody, request: Request):
         _check_invite_token(request)
