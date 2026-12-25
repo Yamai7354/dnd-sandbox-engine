@@ -21,6 +21,11 @@ from core.campaign_state import (
     push_undo_snapshot,
     save_clocks,
 )
+from core.character_creator import (
+    PlayerCharacter,
+    generate_character_from_concept,
+    load_catalog_archetypes,
+)
 from core.database import add_chat_message, get_recent_history
 from core.dm_pipeline_v2 import DMPipelineV2
 from core.lorebook import (
@@ -91,6 +96,12 @@ class StreamTurnBody(BaseModel):
 class SessionZeroBody(BaseModel):
     world_idea: str
     style: str = "balanced adventure"
+
+
+class GenerateCharacterBody(BaseModel):
+    concept: str
+    name_hint: str = ""
+    save: bool = True
 
 
 class GenerateWorldBody(BaseModel):
@@ -219,6 +230,50 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         outcome = roll_check(_get_ruleset(), modifier=body.modifier, dc=body.dc, advantage=adv)
         record_mechanic_event(db, "dice_roll", body.label, outcome.summary, outcome.model_dump())
         return outcome.model_dump()
+
+    # ── Character Creation ───────────────────────────────────────────────────
+
+    @router.get("/character")
+    async def get_character():
+        char = load_character(db)
+        return {"character": char}
+
+    @router.get("/character/archetypes")
+    async def list_character_archetypes():
+        return {"archetypes": load_catalog_archetypes(memory_hub.graph_path)}
+
+    @router.post("/character")
+    async def save_player_character(char: PlayerCharacter, request: Request):
+        _check_invite_token(request)
+        char.dead = char.hp <= 0
+        save_character(db, char.model_dump())
+        edges = char.to_kg_edges(world_id=campaign_scope.world_id)
+        if edges:
+            memory_hub.ingest_contract_edges(
+                edges,
+                export_namespaces=campaign_scope.visible_namespaces(),
+            )
+        return {"character": char.model_dump()}
+
+    @router.post("/character/generate")
+    async def generate_player_character(body: GenerateCharacterBody, request: Request):
+        _check_invite_token(request)
+        ruleset = _get_ruleset()
+        char = await generate_character_from_concept(
+            llm_router,
+            concept=body.concept,
+            ruleset=ruleset,
+            name_hint=body.name_hint,
+        )
+        if body.save:
+            save_character(db, char.model_dump())
+            edges = char.to_kg_edges(world_id=campaign_scope.world_id)
+            if edges:
+                memory_hub.ingest_contract_edges(
+                    edges,
+                    export_namespaces=campaign_scope.visible_namespaces(),
+                )
+        return {"character": char.model_dump()}
 
     # ── Dynamic Clocks ───────────────────────────────────────────────────────
 
@@ -646,6 +701,12 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             f"{char.get('name', 'Adventurer')} Lv {char.get('level', 1)} "
             f"{char.get('race', '')} {char.get('character_class') or char.get('class', '')}"
         ).strip()
+        if char.get("goal"):
+            char_summary += f" | Goal: {char['goal']}"
+        if char.get("flaw"):
+            char_summary += f" | Flaw: {char['flaw']}"
+        if char.get("backstory"):
+            char_summary += f" | Backstory: {str(char['backstory'])[:220]}"
 
         notes = load_director_notes(db)
         if notes is None or body.world_idea.strip():
