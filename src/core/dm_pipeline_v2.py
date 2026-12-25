@@ -208,6 +208,7 @@ class DMPipelineV2:
         player_input: str,
         intent: str,
         roll_outcome: RollOutcome | None = None,
+        director_notes: str = "",
     ) -> str:
         """Assemble the DM user prompt via MAR's ``ContextPipeline``."""
         req = RunRequest(
@@ -216,6 +217,7 @@ class DMPipelineV2:
             input=player_input,
             metadata={
                 "state_snapshot": state_snapshot,
+                "director_notes": director_notes,
                 "recalled_snippets": recalled_snippets,
                 "history_text": history_text,
                 "intent": intent,
@@ -236,6 +238,7 @@ class DMPipelineV2:
         player_input: str,
         intent: str,
         roll_outcome: RollOutcome | None = None,
+        director_notes: str = "",
     ) -> AsyncIterator[str]:
         system_prompt = self.build_system_prompt(ruleset)
         user_prompt = await self.assemble_user_prompt(
@@ -245,6 +248,7 @@ class DMPipelineV2:
             player_input=player_input,
             intent=intent,
             roll_outcome=roll_outcome,
+            director_notes=director_notes,
         )
         async for token in self.llm.generate_text_stream(
             user_prompt,

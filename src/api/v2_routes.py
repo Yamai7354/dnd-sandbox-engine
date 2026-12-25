@@ -45,6 +45,15 @@ from core.ruleset import (
     roll_check,
 )
 from core.speech import SpeechService
+from core.story_director import (
+    advance_director_plan,
+    director_notes_to_edges,
+    format_director_notes_for_prompt,
+    generate_world_blueprint,
+    load_director_notes,
+    save_director_notes,
+    should_replan_director,
+)
 
 _RULESET_KEY = "active_ruleset"
 
@@ -287,6 +296,8 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         history_text = "\n".join(f"{m.role}: {m.content}" for m in recent)
         snapshot = _snapshot(player_id=body.player_id)
         _, current_loc = _load_player()
+        director_notes = load_director_notes(db)
+        director_text = format_director_notes_for_prompt(director_notes)
 
         async def _sse():
             meta = {
@@ -306,6 +317,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                     player_input=body.message,
                     intent=intent,
                     roll_outcome=roll_outcome,
+                    director_notes=director_text,
                 ):
                     collected.append(tok)
                     yield f"data: {json.dumps({'type': 'token', 'text': tok})}\n\n"
@@ -333,21 +345,94 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
                     model=pipeline.embed.model,
                     metadata={"intent": intent, "location": current_loc, "player_id": body.player_id},
                 )
+            director_updated = False
+            if director_notes is not None:
+                director_notes.turn_counter += 1
+                if should_replan_director(director_notes, intent=intent):
+                    try:
+                        clocks = load_clocks(db)
+                        director_notes, tick_ids = await advance_director_plan(
+                            llm_router,
+                            notes=director_notes,
+                            clocks=clocks,
+                            recent_history=history_text,
+                            player_input=body.message,
+                            dm_reply=full_reply,
+                            ruleset=ruleset,
+                        )
+                        if tick_ids:
+                            changed = False
+                            for c in clocks:
+                                if c.id in tick_ids and not c.completed:
+                                    just_triggered = c.tick(1)
+                                    changed = True
+                                    if just_triggered:
+                                        record_mechanic_event(
+                                            db,
+                                            "clock_triggered",
+                                            f"Clock Filled: {c.label}",
+                                            c.consequence or f"{c.label} reached {c.filled}/{c.segments}.",
+                                            c.model_dump(),
+                                        )
+                            if changed:
+                                save_clocks(db, clocks)
+                        director_updated = True
+                    except Exception as exc:
+                        print(f"[Director] Replan skipped ({exc})")
+                save_director_notes(db, director_notes)
             chips = await pipeline.suggest_actions(full_reply, ruleset)
-            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated})}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    @router.get("/dm/director")
+    async def get_director_notes(request: Request):
+        _check_invite_token(request)
+        notes = load_director_notes(db)
+        return {"notes": notes.model_dump() if notes else None}
 
     @router.post("/dm/start")
     async def dm_start_story(body: StartStoryBody, request: Request):
         _check_invite_token(request)
         ruleset = _get_ruleset()
+        char = load_character(db) or {}
+        char_summary = (
+            f"{char.get('name', 'Adventurer')} Lv {char.get('level', 1)} "
+            f"{char.get('race', '')} {char.get('character_class') or char.get('class', '')}"
+        ).strip()
+
+        notes = load_director_notes(db)
+        if notes is None or body.world_idea.strip():
+            try:
+                notes, starter_clocks = await generate_world_blueprint(
+                    llm_router,
+                    ruleset=ruleset,
+                    world_idea=body.world_idea,
+                    character_summary=char_summary,
+                )
+                save_director_notes(db, notes)
+                if starter_clocks:
+                    existing_clocks = load_clocks(db)
+                    save_clocks(db, existing_clocks + starter_clocks)
+                if notes.starting_location:
+                    _upsert(db, "player_location", notes.starting_location)
+                edges = director_notes_to_edges(notes, world_id=campaign_scope.world_id)
+                if edges:
+                    memory_hub.ingest_contract_edges(
+                        edges,
+                        export_namespaces=campaign_scope.visible_namespaces(),
+                    )
+            except Exception as exc:
+                print(f"[Director] Genesis pass skipped ({exc})")
+
         snapshot = _snapshot(player_id=body.player_id)
+        director_block = format_director_notes_for_prompt(notes)
         opening_prompt = (
             "Drop the player straight into an unforgettable *in medias res* opening scene "
             "(2 short, vivid paragraphs). Give them immediate sensory tension, one memorable NPC "
             "or threat already in motion, and end on a sharp choice. No preamble.\n\n"
             f"World / Hook: {body.world_idea or ruleset.genre}\n\n"
+            f"{director_block}\n\n"
             f"{snapshot}"
         )
         text = await llm_router.generate_text(
@@ -362,9 +447,14 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             player_input="[STORY_START]",
             dm_reply=text,
             intent="story_start",
+            location=(notes.starting_location if notes else ""),
         )
         chips = await pipeline.suggest_actions(text, ruleset)
-        return {"text": text, "suggested_actions": chips}
+        return {
+            "text": text,
+            "suggested_actions": chips,
+            "starting_location": notes.starting_location if notes else "",
+        }
 
     @router.post("/dm/recap")
     async def dm_recap(request: Request):

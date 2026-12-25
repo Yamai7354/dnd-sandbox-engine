@@ -29,6 +29,21 @@ class _CampaignStateProvider:
         )
 
 
+class _DirectorNotesProvider:
+    async def provide(self, *, context: RunContext) -> Sequence[ContextFragment]:
+        notes = str(context.request.metadata.get("director_notes", "")).strip()
+        if not notes:
+            return ()
+        return (
+            ContextFragment(
+                source="director_notes",
+                kind="plan",
+                priority=15,
+                content=f"### DIRECTOR'S NOTEBOOK (PRIVATE)\n{notes}",
+            ),
+        )
+
+
 class _RecalledMemoryProvider:
     async def provide(self, *, context: RunContext) -> Sequence[ContextFragment]:
         snippets = context.request.metadata.get("recalled_snippets") or []
@@ -86,6 +101,7 @@ class _PlayerTurnProvider:
 
 DM_PROVIDER_ORDER = (
     "campaign_state",
+    "director_notes",
     "recalled_memory",
     "recent_history",
     "player_turn",
@@ -96,6 +112,7 @@ def build_dm_context_pipeline() -> ContextPipeline:
     """Create a MAR ``ContextPipeline`` registered with the D&D DM providers."""
     registry = ContextProviderRegistry()
     registry.register("campaign_state", _CampaignStateProvider())
+    registry.register("director_notes", _DirectorNotesProvider())
     registry.register("recalled_memory", _RecalledMemoryProvider())
     registry.register("recent_history", _RecentHistoryProvider())
     registry.register("player_turn", _PlayerTurnProvider())
