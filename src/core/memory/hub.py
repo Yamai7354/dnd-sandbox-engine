@@ -391,6 +391,98 @@ class CampaignMemoryHub:
             _qdrant_store=self._qdrant_store,
         )
 
+    def ensure_namespace(self, namespace_id: str, *, description: str = "", parent_id: str | None = None) -> Any:
+        """Register a ``dnd:``-prefixed namespace if absent and return its scoped handle."""
+        if not namespace_id.startswith("dnd:"):
+            raise ValueError(f"Refusing namespace '{namespace_id}': must start with 'dnd:'.")
+        if self._kernel.namespaces.get(namespace_id) is None:
+            self._kernel.register_namespace(
+                Namespace(id=namespace_id, parent_id=parent_id, description=description or namespace_id),
+                actor=self.actor,
+            )
+        return self._kernel.scope(namespace_id, actor=self.actor)
+
+    def existing_seed_keys(self) -> set[str]:
+        """Return all ``seed_key`` values currently recorded in the kernel store."""
+        all_stmts = getattr(self._kernel.store, "all_statements", None)
+        if not callable(all_stmts):
+            return set()
+        keys: set[str] = set()
+        for stmt in all_stmts():
+            props = getattr(stmt, "properties", None) or {}
+            sk = props.get("seed_key")
+            if sk:
+                keys.add(str(sk))
+        return keys
+
+    def ingest_contract_edges(
+        self,
+        edges: list[Any],
+        *,
+        export_namespaces: list[str] | None = None,
+    ) -> tuple[int, int]:
+        """Idempotently ingest validated ``KGEdgeContract`` items and export NetworkX once.
+
+        Returns ``(inserted_count, skipped_count)``.
+        """
+        from models.entity import EntityCreate
+        from models.relation import RelationCreate
+        from models.statement import StatementCreate
+        from provenance.models import ProvenanceRecord
+
+        seen = self.existing_seed_keys()
+        inserted = 0
+        skipped = 0
+        scopes: dict[str, Any] = {}
+
+        for edge in edges:
+            seed_key = f"{edge.namespace}|{edge.subject_key}|{edge.relation.value}|{edge.object_key}"
+            if seed_key in seen:
+                skipped += 1
+                continue
+            scope = scopes.get(edge.namespace)
+            if scope is None:
+                scope = self.ensure_namespace(edge.namespace, description=f"Seeded namespace {edge.namespace}")
+                scopes[edge.namespace] = scope
+            props = dict(edge.properties or {})
+            props["seed_key"] = seed_key
+            props["source_document"] = edge.source_document
+            props["subject_key"] = edge.subject_key
+            props["object_key"] = edge.object_key
+            scope.ingest(
+                StatementCreate(
+                    subject=EntityCreate(
+                        label=edge.subject_label,
+                        type=edge.subject_type.value,
+                        namespace=edge.namespace,
+                    ),
+                    relation=RelationCreate(
+                        label=edge.relation.value,
+                        type=edge.relation.value,
+                        namespace=edge.namespace,
+                    ),
+                    object=EntityCreate(
+                        label=edge.object_label,
+                        type=edge.object_type.value,
+                        namespace=edge.namespace,
+                    ),
+                    namespace=edge.namespace,
+                    provenance=ProvenanceRecord(
+                        source="seed",
+                        source_id=edge.source_document,
+                        extractor="dnd_seed_kg",
+                    ),
+                    properties=props,
+                )
+            )
+            seen.add(seed_key)
+            inserted += 1
+
+        if export_namespaces is not None:
+            graph = _project_kernel_to_networkx(self._kernel, export_namespaces)
+            export_networkx_graph(graph, self.graph_path)
+        return inserted, skipped
+
     def close(self) -> None:
         close_fn = getattr(self._kernel, "close", None)
         if callable(close_fn):

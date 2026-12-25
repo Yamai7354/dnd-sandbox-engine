@@ -37,6 +37,11 @@ cloudflared-windows-amd64.exe
 .DS_Store
 Thumbs.db
 
+# Raw external datasets (keep local only; seed script reads from here)
+docs/datasets/*.csv
+docs/datasets/*.tsv
+docs/datasets/srd/
+
 # IDE
 .idea/
 *.suo
