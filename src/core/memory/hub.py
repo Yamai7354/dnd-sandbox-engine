@@ -1,0 +1,238 @@
+"""Campaign memory factory — the ONE file in ``dnd`` allowed to hold a bare ``KnowledgeGraphKernel``.
+
+Isolation guarantees so CRS stores are never touched or overwritten:
+1. Qdrant collection defaults to ``dnd_kgk_768`` (768-d for google/embeddinggemma-2) and
+   ``assert_safe_collection_name`` refuses ``kgk_*`` or ``ape*`` prefixes.
+2. Each campaign gets its own directory under ``data/campaigns/<campaign_id>/`` with
+   separate ``kgk.db`` (event log) and ``graph.json`` (NetworkX projection).
+3. Every namespace is prefixed with ``dnd:`` (``dnd:world:*``, ``dnd:campaign:*``, ``dnd:npc:*``)
+   and accessed through KGK's scoped handle.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import networkx as nx
+from kgk import KnowledgeGraphKernel, Namespace
+
+DEFAULT_QDRANT_COLLECTION = "dnd_kgk_768"
+DEFAULT_VECTOR_SIZE = 768
+REGISTRATION_ACTOR = "dnd-campaign-memory"
+_FORBIDDEN_PREFIXES = ("kgk_", "ape_", "ape.", "char:", "world:")
+_SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def _slug(raw: str) -> str:
+    cleaned = _SAFE_ID_RE.sub("-", (raw or "default").strip()).strip("-").lower()
+    return cleaned or "default"
+
+
+def assert_safe_collection_name(name: str) -> str:
+    """Fail loudly if a Qdrant collection name could collide with CRS/KGK stores."""
+    normalized = (name or "").strip()
+    if not normalized:
+        raise ValueError("Qdrant collection name must not be empty.")
+    low = normalized.lower()
+    if any(low.startswith(prefix) for prefix in _FORBIDDEN_PREFIXES):
+        raise ValueError(
+            f"Refusing Qdrant collection '{normalized}': reserved for CRS/KGK stores. "
+            f"Use a 'dnd_' prefixed collection such as '{DEFAULT_QDRANT_COLLECTION}'."
+        )
+    if not low.startswith("dnd_"):
+        raise ValueError(
+            f"Refusing Qdrant collection '{normalized}': D&D collections must start with 'dnd_'."
+        )
+    return normalized
+
+
+def _project_kernel_to_networkx(kernel: KnowledgeGraphKernel, namespaces: list[str]) -> nx.MultiDiGraph:
+    """Project entities and relations from the given KGK namespaces into a NetworkX graph."""
+    g = nx.MultiDiGraph()
+    ns_set = set(namespaces)
+
+    for entity in kernel.store.all_entities():
+        if ns_set and getattr(entity, "namespace", None) not in ns_set:
+            continue
+        attrs = entity.model_dump(mode="json") if hasattr(entity, "model_dump") else dict(entity.__dict__)
+        g.add_node(entity.id, **attrs)
+
+    all_rels = getattr(kernel.store, "all_relations", None)
+    if callable(all_rels):
+        for rel in all_rels():
+            if ns_set and getattr(rel, "namespace", None) not in ns_set:
+                continue
+            attrs = rel.model_dump(mode="json") if hasattr(rel, "model_dump") else dict(rel.__dict__)
+            g.add_edge(rel.source_id, rel.target_id, key=rel.id, **attrs)
+
+    return g
+
+
+def export_networkx_graph(graph: nx.MultiDiGraph, path: Path) -> Path:
+    """Persist a NetworkX graph as node-link JSON (atomic write)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = nx.node_link_data(graph, edges="links")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_networkx_graph(path: Path) -> nx.MultiDiGraph:
+    """Load a NetworkX graph from node-link JSON, returning an empty graph if absent."""
+    if not path.exists():
+        return nx.MultiDiGraph()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return nx.node_link_graph(data, directed=True, multigraph=True, edges="links")
+
+
+@dataclass
+class CampaignMemoryScope:
+    """Scoped KGK handles for a single campaign and its world."""
+
+    campaign_id: str
+    world_id: str
+    campaign_ns: str
+    world_ns: str
+    campaign_scope: Any
+    world_scope: Any
+    graph_path: Path
+    _kernel: KnowledgeGraphKernel
+
+    def npc_scope(self, npc_id: str, *, actor: str = REGISTRATION_ACTOR) -> Any:
+        """Register (if needed) and return a scoped handle for an NPC inside this campaign."""
+        npc_ns = f"dnd:npc:{_slug(self.campaign_id)}:{_slug(npc_id)}"
+        if self._kernel.namespaces.get(npc_ns) is None:
+            self._kernel.register_namespace(
+                Namespace(
+                    id=npc_ns,
+                    parent_id=self.campaign_ns,
+                    description=f"NPC memory for {npc_id} in campaign {self.campaign_id}",
+                ),
+                actor=actor,
+            )
+        return self._kernel.scope(npc_ns, actor=actor)
+
+    def visible_namespaces(self, npc_id: str | None = None) -> list[str]:
+        namespaces = [self.world_ns, self.campaign_ns]
+        if npc_id:
+            namespaces.append(f"dnd:npc:{_slug(self.campaign_id)}:{_slug(npc_id)}")
+        return namespaces
+
+    def build_networkx_graph(self) -> nx.MultiDiGraph:
+        return _project_kernel_to_networkx(self._kernel, self.visible_namespaces())
+
+    def save_networkx_graph(self) -> Path:
+        return export_networkx_graph(self.build_networkx_graph(), self.graph_path)
+
+
+class CampaignMemoryHub:
+    """Trusted owner of a campaign-isolated KGK kernel + optional Qdrant store."""
+
+    def __init__(
+        self,
+        campaign_id: str,
+        *,
+        data_root: Path | str | None = None,
+        qdrant_url: str | None = None,
+        collection_name: str | None = None,
+        vector_size: int = DEFAULT_VECTOR_SIZE,
+        use_memory_only: bool = False,
+        actor: str = REGISTRATION_ACTOR,
+    ) -> None:
+        self.campaign_id = _slug(campaign_id)
+        self.actor = actor
+        self.collection_name = assert_safe_collection_name(
+            collection_name or os.getenv("DND_QDRANT_COLLECTION", DEFAULT_QDRANT_COLLECTION)
+        )
+        self.vector_size = vector_size
+
+        base_root = Path(data_root) if data_root is not None else Path(os.getenv("DND_DATA_DIR", "data"))
+        self.campaign_dir = base_root / "campaigns" / self.campaign_id
+        self.kgk_db_path = self.campaign_dir / "kgk.db"
+        self.graph_path = self.campaign_dir / "graph.json"
+        self.runtime_db_path = self.campaign_dir / "runtime.db"
+
+        self._qdrant_store = None
+        if not use_memory_only:
+            self.campaign_dir.mkdir(parents=True, exist_ok=True)
+            resolved_qdrant_url = qdrant_url if qdrant_url is not None else os.getenv("QDRANT_URL", "")
+            if resolved_qdrant_url:
+                self._qdrant_store = self._connect_qdrant(resolved_qdrant_url)
+            self._kernel = self._build_persistent_kernel()
+        else:
+            self._kernel = KnowledgeGraphKernel()
+
+    def _connect_qdrant(self, url: str) -> Any | None:
+        try:
+            from storage.qdrant.embedding_store import QdrantEmbeddingStore
+
+            return QdrantEmbeddingStore(
+                url=url,
+                collection_name=self.collection_name,
+                vector_size=self.vector_size,
+            )
+        except Exception as exc:
+            print(f"[KGK] Qdrant unavailable at {url} ({exc}); continuing without vector store.")
+            return None
+
+    def _build_persistent_kernel(self) -> KnowledgeGraphKernel:
+        try:
+            return KnowledgeGraphKernel(
+                db_path=str(self.kgk_db_path),
+                embedding_store=self._qdrant_store,
+            )
+        except TypeError:
+            # Older KGK constructors take storage/event_log kwargs or bare in-memory init.
+            try:
+                from storage.sqlite.store import SQLiteEventStore
+
+                event_store = SQLiteEventStore(str(self.kgk_db_path))
+                return KnowledgeGraphKernel(
+                    event_store=event_store,
+                    embedding_store=self._qdrant_store,
+                )
+            except Exception as exc:
+                print(f"[KGK] Persistent kernel init fell back to in-memory ({exc}).")
+                return KnowledgeGraphKernel()
+
+    def issue_campaign(self, world_id: str = "default") -> CampaignMemoryScope:
+        """Register ``dnd:world:*`` and ``dnd:campaign:*`` namespaces and return scoped handles."""
+        world_ns = f"dnd:world:{_slug(world_id)}"
+        campaign_ns = f"dnd:campaign:{self.campaign_id}"
+
+        if self._kernel.namespaces.get(world_ns) is None:
+            self._kernel.register_namespace(
+                Namespace(id=world_ns, description=f"D&D shared world {world_ns}"),
+                actor=self.actor,
+            )
+        if self._kernel.namespaces.get(campaign_ns) is None:
+            self._kernel.register_namespace(
+                Namespace(
+                    id=campaign_ns,
+                    parent_id=world_ns,
+                    description=f"D&D campaign {self.campaign_id}",
+                ),
+                actor=self.actor,
+            )
+
+        return CampaignMemoryScope(
+            campaign_id=self.campaign_id,
+            world_id=_slug(world_id),
+            campaign_ns=campaign_ns,
+            world_ns=world_ns,
+            campaign_scope=self._kernel.scope(campaign_ns, actor=self.actor),
+            world_scope=self._kernel.scope(world_ns, actor=self.actor),
+            graph_path=self.graph_path,
+            _kernel=self._kernel,
+        )
+
+    def close(self) -> None:
+        close_fn = getattr(self._kernel, "close", None)
+        if callable(close_fn):
+            close_fn()

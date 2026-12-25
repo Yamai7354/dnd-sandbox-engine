@@ -5,6 +5,8 @@ from collections import deque
 from datetime import datetime, timezone
 from openai import AsyncOpenAI
 
+from .ai_clients import openrouter_extra_body
+
 
 # ---------------------------------------------------------------------------
 # LLM Routing Profiles
@@ -40,6 +42,12 @@ def _build_profiles() -> dict:
     desktop_story_model = os.getenv("DESKTOP_STORY_MODEL",  "local-model")
     desktop_logic_model = os.getenv("DESKTOP_LOGIC_MODEL",  "local-model")
 
+    cloud_story_url     = os.getenv("VOICE_URL") or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
+    cloud_logic_url     = os.getenv("HELPER_URL") or cloud_story_url
+    cloud_story_model   = os.getenv("VOICE_MODEL") or "deepseek/deepseek-chat"
+    cloud_logic_model   = os.getenv("HELPER_MODEL") or cloud_story_model
+    cloud_api_key       = os.getenv("OPENROUTER_API_KEY") or os.getenv("VOICE_API_KEY") or ""
+
     return {
         "mac": {
             "label":        "Mac (default)",
@@ -47,6 +55,8 @@ def _build_profiles() -> dict:
             "logic_url":    mac_url,
             "story_model":  mac_story_model,
             "logic_model":  mac_logic_model,
+            "story_key":    "lm-studio",
+            "logic_key":    "lm-studio",
         },
         "desktop": {
             "label":        "Desktop",
@@ -54,6 +64,8 @@ def _build_profiles() -> dict:
             "logic_url":    desktop_url,
             "story_model":  desktop_story_model,
             "logic_model":  desktop_logic_model,
+            "story_key":    "lm-studio",
+            "logic_key":    "lm-studio",
         },
         "split": {
             "label":        "Split (story→Desktop, logic→Mac)",
@@ -61,6 +73,17 @@ def _build_profiles() -> dict:
             "logic_url":    mac_url,
             "story_model":  desktop_story_model,
             "logic_model":  mac_logic_model,
+            "story_key":    "lm-studio",
+            "logic_key":    "lm-studio",
+        },
+        "cloud": {
+            "label":        "Cloud (Voice + Helper)",
+            "story_url":    cloud_story_url,
+            "logic_url":    cloud_logic_url,
+            "story_model":  cloud_story_model,
+            "logic_model":  cloud_logic_model,
+            "story_key":    cloud_api_key or "not-set",
+            "logic_key":    cloud_api_key or "not-set",
         },
     }
 
@@ -73,7 +96,13 @@ class ModelRouter:
 
     def __init__(self):
         self.profiles = _build_profiles()
-        self._active  = "mac"
+        default_profile = os.getenv("LLM_PROFILE", "").strip().lower()
+        if default_profile in self.profiles:
+            self._active = default_profile
+        elif os.getenv("OPENROUTER_API_KEY") or os.getenv("VOICE_PROVIDER", "").lower() == "cloud":
+            self._active = "cloud"
+        else:
+            self._active = "mac"
         self._apply_profile(self._active)
         self.comfyui_url = os.getenv("COMFYUI_DESKTOP_URL", "http://127.0.0.1:8188")
 
@@ -83,8 +112,10 @@ class ModelRouter:
 
     def _apply_profile(self, name: str) -> None:
         p = self.profiles[name]
-        self.story_client = AsyncOpenAI(base_url=p["story_url"], api_key="lm-studio")
-        self.logic_client = AsyncOpenAI(base_url=p["logic_url"],  api_key="lm-studio")
+        self.story_client = AsyncOpenAI(base_url=p["story_url"], api_key=p.get("story_key", "lm-studio"))
+        self.logic_client = AsyncOpenAI(base_url=p["logic_url"], api_key=p.get("logic_key", "lm-studio"))
+        self.story_url    = p["story_url"]
+        self.logic_url    = p["logic_url"]
         self.story_model  = p["story_model"]
         self.logic_model  = p["logic_model"]
         self._active      = name
@@ -164,15 +195,20 @@ class ModelRouter:
             "streaming":     False,
         }
         try:
-            response = await client.chat.completions.create(
-                model=model,
-                messages=[
+            url = self.story_url if task_type in _STORY_TASKS else self.logic_url
+            extra = openrouter_extra_body(url)
+            kwargs = {
+                "model": model,
+                "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user",   "content": prompt},
                 ],
-                temperature=temp,
-                timeout=timeout,
-            )
+                "temperature": temp,
+                "timeout": timeout,
+            }
+            if extra:
+                kwargs["extra_body"] = extra
+            response = await client.chat.completions.create(**kwargs)
             text = response.choices[0].message.content
             entry["response"] = text[:1000]
             entry["ok"] = True
@@ -214,16 +250,21 @@ class ModelRouter:
         }
         collected: list[str] = []
         try:
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=[
+            url = self.story_url if task_type in _STORY_TASKS else self.logic_url
+            extra = openrouter_extra_body(url)
+            kwargs = {
+                "model": model,
+                "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user",   "content": prompt},
                 ],
-                temperature=temp,
-                timeout=timeout,
-                stream=True,
-            )
+                "temperature": temp,
+                "timeout": timeout,
+                "stream": True,
+            }
+            if extra:
+                kwargs["extra_body"] = extra
+            stream = await client.chat.completions.create(**kwargs)
             async for chunk in stream:
                 content = chunk.choices[0].delta.content
                 if content is not None:

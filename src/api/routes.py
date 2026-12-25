@@ -43,7 +43,10 @@ from core.reputation import (
 )
 from core import interview as interview_engine
 from core.interview import INTERVIEW_STEPS
-from neo4j import GraphDatabase
+try:
+    from neo4j import GraphDatabase
+except ImportError:
+    GraphDatabase = None
 from core.mechanics.dice import DiceEngine
 from core.mechanics.navigation import NavigationEngine
 from core.mechanics.inventory import InventoryEngine, InventoryItem
@@ -81,7 +84,11 @@ llm_router = ModelRouter()
 _neo4j_uri  = os.getenv("NEO4J_URI",      "bolt://localhost:7687")
 _neo4j_user = os.getenv("NEO4J_USER",     "neo4j")
 _neo4j_pass = os.getenv("NEO4J_PASSWORD", "memorygraphdev")
-neo_driver  = GraphDatabase.driver(_neo4j_uri, auth=(_neo4j_user, _neo4j_pass))
+neo_driver  = (
+    GraphDatabase.driver(_neo4j_uri, auth=(_neo4j_user, _neo4j_pass))
+    if GraphDatabase is not None and os.getenv("NEO4J_ENABLED", "").lower() in ("1", "true", "yes")
+    else None
+)
 db = init_db()
 dice_engine = DiceEngine()
 

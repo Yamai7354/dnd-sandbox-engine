@@ -55,6 +55,8 @@ class MapEngine:
     # ── schema ────────────────────────────────────────────────────────────────
 
     def _ensure_constraints(self):
+        if self.neo is None:
+            return
         stmts = [
             "CREATE CONSTRAINT map_location_id IF NOT EXISTS "
             "FOR (n:MapLocation) REQUIRE n.id IS UNIQUE",
