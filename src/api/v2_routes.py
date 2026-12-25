@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from core.ai_clients import DecisionClient, EmbeddingClient, RerankClient
@@ -36,6 +36,7 @@ from core.lorebook import (
     save_lore_entries,
 )
 from core.memory.hub import CampaignMemoryHub
+from core.memory.kg_viewer import get_kg_stats, render_kg_pyvis_html
 from core.memory.three_state import evaluate_turn_admission
 from core.game_persistence import (
     _load,
@@ -735,6 +736,14 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         _check_invite_token(request)
         notes = load_director_notes(db)
         return {"notes": notes.model_dump() if notes else None}
+
+    @router.get("/kg/stats")
+    async def kg_stats():
+        return get_kg_stats(memory_hub.graph_path)
+
+    @router.get("/kg/view", response_class=HTMLResponse)
+    async def kg_view(scope: str = "world", limit: int = 300, q: str = ""):
+        return HTMLResponse(render_kg_pyvis_html(memory_hub.graph_path, scope=scope, limit=limit, query=q))
 
     @router.get("/diagnostics")
     async def get_diagnostics(request: Request):

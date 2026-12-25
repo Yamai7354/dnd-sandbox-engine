@@ -576,6 +576,14 @@ export default function RulesPanel() {
           {showDiag && (
             <button type="button" onClick={loadDiagnostics} style={btnStyle()}>Refresh</button>
           )}
+          <a
+            href="/api/v2/kg/view?scope=world"
+            target="_blank"
+            rel="noreferrer"
+            style={{ ...btnStyle('rgba(16,185,129,0.18)'), textDecoration: 'none' }}
+          >
+            View KG
+          </a>
         </div>
         {showDiag && diag && (
           <div style={{ fontSize: '0.72rem', background: 'rgba(255,255,255,0.03)', padding: '8px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
