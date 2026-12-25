@@ -14,6 +14,7 @@ export default function ChatPanel() {
   const [currentLocation, setCurrentLocation] = useState('');
   const [suggestions, setSuggestions] = useState([]);
   const scrollRef = useRef(null);
+  const inputRef = useRef(null);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -236,12 +237,13 @@ export default function ChatPanel() {
         </div>
       )}
 
-      <div className="chat-input-wrapper">
+      <div className="chat-input-wrapper" onClick={() => inputRef.current?.focus()}>
         <VoiceMicButton
           disabled={loading}
           onTranscript={(text) => setInput((prev) => (prev ? `${prev} ${text}` : text))}
         />
         <input
+          ref={inputRef}
           type="text"
           className="chat-input"
           value={input}

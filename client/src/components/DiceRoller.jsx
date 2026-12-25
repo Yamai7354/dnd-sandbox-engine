@@ -22,13 +22,33 @@ export default function DiceRoller() {
     setRolling(true);
     setSkillResult(null);
     try {
-      const res = await fetch(`${API}/api/roll`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sides, modifier: parseInt(modifier) || 0 }),
-      });
-      const data = await res.json();
-      setTimeout(() => { setResult(data); setRolling(false); }, 400);
+      const mod = parseInt(modifier) || 0;
+      const base = Math.floor(Math.random() * sides) + 1;
+      const total = base + mod;
+      const data = {
+        base,
+        modifier: mod,
+        total,
+        is_critical_success: sides === 20 && base === 20,
+        is_critical_failure: sides === 20 && base === 1,
+      };
+      // Log d20 rolls server-side via v2 so the DM stays in sync
+      if (sides === 20) {
+        const res = await fetch(`${API}/api/v2/roll`, {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify({ label: 'd20 roll', modifier: mod, dc: null }),
+        });
+        if (res.ok) {
+          const srv = await res.json();
+          const srvBase = srv.rolls?.[0] ?? base;
+          data.base = srvBase;
+          data.total = srv.total ?? total;
+          data.is_critical_success = srvBase === 20;
+          data.is_critical_failure = srvBase === 1;
+        }
+      }
+      setTimeout(() => { setResult(data); setRolling(false); }, 250);
       setCombatStatus(null);
     } catch { setRolling(false); }
   };
@@ -151,29 +171,7 @@ export default function DiceRoller() {
         )}
       </div>
 
-      {/* Manual combat trigger */}
-      <div style={{ marginTop: '10px', borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: '10px' }}>
-        <button
-          onClick={startCombat}
-          style={{
-            width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
-            padding: '6px', borderRadius: '4px', border: 'none', cursor: 'pointer',
-            background: 'rgba(239,68,68,0.12)', color: 'var(--accent-red)', fontSize: '0.72rem', fontWeight: 600,
-          }}
-        >
-          <Swords size={12} />
-          Start a Fight
-        </button>
-        {combatStatus && (
-          <div style={{
-            marginTop: '6px', fontSize: '0.68rem', padding: '5px 7px', borderRadius: '4px',
-            background: combatStatus.error ? 'rgba(239,68,68,0.08)' : 'rgba(34,197,94,0.08)',
-            color: combatStatus.error ? 'var(--accent-red)' : 'var(--accent-green)',
-          }}>
-            {combatStatus.error ? combatStatus.error : `Combat started: ${combatStatus.enemy}`}
-          </div>
-        )}
-      </div>
+      {/* Manual combat trigger removed in v2 — combat flows directly in DM chat */}
     </div>
   );
 }
