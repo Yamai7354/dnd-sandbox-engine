@@ -682,6 +682,36 @@ class CampaignMemoryHub:
             export_networkx_graph(graph, self.graph_path)
         return inserted, skipped
 
+    def reset_campaign_and_world(self, world_id: str = "default") -> dict[str, int]:
+        """Clear ``dnd:campaign:<id>`` and ``dnd:world:<id>`` while keeping ``dnd:catalog`` intact."""
+        target_ns = (f"dnd:campaign:{self.campaign_id}", f"dnd:world:{_slug(world_id)}")
+        removed = {"statements": 0, "entities": 0, "relations": 0}
+        if not self.kgk_db_path.exists():
+            return removed
+        import sqlite3
+
+        conn = sqlite3.connect(str(self.kgk_db_path), check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            placeholders = ",".join("?" for _ in target_ns)
+            for table in ("statements", "entities", "relations"):
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE namespace IN ({placeholders})",
+                    target_ns,
+                )
+                removed[table] = int(cur.rowcount or 0)
+            conn.commit()
+        finally:
+            conn.close()
+        # Refresh NetworkX projection from remaining catalog/hub + empty campaign/world
+        try:
+            export_namespaces = ["dnd:hub", "dnd:catalog", *target_ns]
+            graph = _project_kernel_to_networkx(self._kernel, export_namespaces)
+            export_networkx_graph(graph, self.graph_path)
+        except Exception as exc:
+            print(f"[KGK] reset graph export skipped ({exc})")
+        return removed
+
     def close(self) -> None:
         close_fn = getattr(self._kernel, "close", None)
         if callable(close_fn):

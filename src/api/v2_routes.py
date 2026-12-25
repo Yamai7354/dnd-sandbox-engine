@@ -26,7 +26,7 @@ from core.character_creator import (
     generate_character_from_concept,
     load_catalog_archetypes,
 )
-from core.database import add_chat_message, get_recent_history
+from core.database import ConversationLog, add_chat_message, get_recent_history
 from core.dm_pipeline_v2 import DMPipelineV2, REPLY_MODE_HINTS
 from core.lorebook import (
     LoreEntry,
@@ -106,6 +106,16 @@ class GenerateCharacterBody(BaseModel):
     concept: str
     name_hint: str = ""
     save: bool = True
+
+
+class SaveSlotBody(BaseModel):
+    name: str = "Quick Save"
+    slot_id: str | None = None
+
+
+class ResetCampaignBody(BaseModel):
+    clear_lore: bool = True
+    clear_character: bool = False
 
 
 class GenerateWorldBody(BaseModel):
@@ -749,6 +759,109 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             "custom_equipment": [x.model_dump() for x in world.custom_equipment],
             "custom_threats": [x.model_dump() for x in world.custom_threats],
         }
+
+    # ── Save / Load / Reset ──────────────────────────────────────────────────
+
+    _SAVES_KEY = "dm_save_slots"
+    _SNAPSHOT_KEYS = (
+        _RULESET_KEY,
+        "dm_director_notes",
+        "dynamic_clocks",
+        "world_lorebook",
+        "player_location",
+        "character",
+        "mechanic_events",
+        "player_gold",
+    )
+
+    @router.get("/dm/saves")
+    async def list_save_slots():
+        slots = _load(db, _SAVES_KEY, {}) or {}
+        summaries = [
+            {
+                "slot_id": sid,
+                "name": s.get("name", sid),
+                "ts": s.get("ts", 0),
+                "location": s.get("location", ""),
+                "hp": s.get("hp"),
+                "max_hp": s.get("max_hp"),
+                "message_count": len(s.get("messages") or []),
+            }
+            for sid, s in slots.items()
+        ]
+        summaries.sort(key=lambda x: x["ts"], reverse=True)
+        return {"saves": summaries}
+
+    @router.post("/dm/saves")
+    async def save_slot(body: SaveSlotBody, request: Request):
+        import time
+
+        _check_invite_token(request)
+        slots = dict(_load(db, _SAVES_KEY, {}) or {})
+        sid = (body.slot_id or f"slot-{uuid.uuid4().hex[:8]}").strip()
+        history = db.query(ConversationLog).order_by(ConversationLog.id.asc()).all()
+        char = load_character(db) or {}
+        _, loc = _load_player()
+        snap_state = {k: _load(db, k) for k in _SNAPSHOT_KEYS}
+        slots[sid] = {
+            "name": body.name.strip() or sid,
+            "ts": int(time.time()),
+            "location": loc,
+            "hp": char.get("hp"),
+            "max_hp": char.get("max_hp"),
+            "state": snap_state,
+            "messages": [{"role": m.role, "content": m.content, "timestamp": m.timestamp} for m in history],
+        }
+        _upsert(db, _SAVES_KEY, slots)
+        return {"slot_id": sid, "name": slots[sid]["name"], "message_count": len(slots[sid]["messages"])}
+
+    @router.post("/dm/saves/{slot_id}/load")
+    async def load_slot(slot_id: str, request: Request):
+        _check_invite_token(request)
+        slots = _load(db, _SAVES_KEY, {}) or {}
+        slot = slots.get(slot_id)
+        if not slot:
+            raise HTTPException(status_code=404, detail=f"Save slot '{slot_id}' not found.")
+        snap_state = slot.get("state") or {}
+        for k in _SNAPSHOT_KEYS:
+            if k in snap_state and snap_state[k] is not None:
+                _upsert(db, k, snap_state[k])
+        db.query(ConversationLog).delete()
+        for m in slot.get("messages") or []:
+            db.add(ConversationLog(role=m.get("role", "assistant"), content=m.get("content", ""), timestamp=m.get("timestamp")))
+        db.commit()
+        return {"ok": True, "slot_id": slot_id, "name": slot.get("name", slot_id)}
+
+    @router.delete("/dm/saves/{slot_id}")
+    async def delete_slot(slot_id: str, request: Request):
+        _check_invite_token(request)
+        slots = dict(_load(db, _SAVES_KEY, {}) or {})
+        if slot_id not in slots:
+            raise HTTPException(status_code=404, detail=f"Save slot '{slot_id}' not found.")
+        slots.pop(slot_id, None)
+        _upsert(db, _SAVES_KEY, slots)
+        return {"ok": True, "deleted": slot_id}
+
+    @router.post("/dm/reset")
+    async def reset_campaign(body: ResetCampaignBody, request: Request):
+        _check_invite_token(request)
+        db.query(ConversationLog).delete()
+        db.commit()
+        for key in ("dm_director_notes", "dynamic_clocks", "mechanic_events", "turn_undo_log", "player_location"):
+            _upsert(db, key, [] if key in ("dynamic_clocks", "mechanic_events", "turn_undo_log") else None)
+        if body.clear_lore:
+            _upsert(db, "world_lorebook", [])
+        if body.clear_character:
+            _upsert(db, "character", None)
+        else:
+            char = load_character(db)
+            if isinstance(char, dict):
+                max_hp = int(char.get("max_hp") or 20)
+                char["hp"] = max_hp
+                char["dead"] = False
+                save_character(db, char)
+        kg_removed = memory_hub.reset_campaign_and_world(world_id=campaign_scope.world_id)
+        return {"ok": True, "kg_removed": kg_removed}
 
     @router.get("/dm/session")
     async def get_saved_session():
