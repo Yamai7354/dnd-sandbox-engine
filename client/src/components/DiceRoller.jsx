@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Dices, Swords } from 'lucide-react';
+import { apiHeaders } from '../apiHeaders';
 
 const API = '';
 
@@ -36,17 +37,27 @@ export default function DiceRoller() {
     setRolling(true);
     setSkillResult(null);
     try {
-      const res = await fetch(`${API}/api/skill_check`, {
+      const res = await fetch(`${API}/api/v2/roll`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify({
-          stat_modifier: parseInt(modifier) || 0,
-          difficulty: parseInt(dc) || 12,
-          skill_name: skill || '',
+          label: skill ? `${skill} check` : 'Skill check',
+          modifier: parseInt(modifier) || 0,
+          dc: parseInt(dc) || null,
         }),
       });
       const data = await res.json();
-      setTimeout(() => { setSkillResult(data); setRolling(false); }, 400);
+      const passed = data.outcome === 'critical_success' || data.outcome === 'success' || data.outcome === 'partial';
+      const normalized = {
+        passed,
+        outcome: data.outcome,
+        base_roll: data.rolls?.join('+') || '0',
+        modifier: data.modifier,
+        total: data.total,
+        difficulty: data.target ?? dc,
+        summary: data.summary,
+      };
+      setTimeout(() => { setSkillResult(normalized); setRolling(false); }, 300);
       setCombatStatus(null);
     } catch { setRolling(false); }
   };

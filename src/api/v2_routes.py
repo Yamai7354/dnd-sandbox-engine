@@ -21,6 +21,7 @@ from core.campaign_state import (
 )
 from core.database import add_chat_message, get_recent_history
 from core.dm_pipeline_v2 import DMPipelineV2
+from core.memory.hub import CampaignMemoryHub
 from core.game_persistence import (
     _load,
     _upsert,
@@ -70,6 +71,11 @@ class SessionZeroBody(BaseModel):
     style: str = "balanced adventure"
 
 
+class StartStoryBody(BaseModel):
+    world_idea: str = ""
+    player_id: str = "player_1"
+
+
 class TtsRequest(BaseModel):
     text: str
     voice_id: str | None = None
@@ -101,6 +107,8 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         rerank_client=RerankClient(),
     )
     speech = SpeechService()
+    memory_hub = CampaignMemoryHub(os.getenv("DND_CAMPAIGN_ID", "default"))
+    campaign_scope = memory_hub.issue_campaign(os.getenv("DND_WORLD_ID", "default"))
 
     def _get_ruleset() -> RuleSet:
         raw = _load(db, _RULESET_KEY)
@@ -241,10 +249,13 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             f"Turn: {body.message[:40]}",
             {"clocks": [c.model_dump() for c in load_clocks(db)]},
         )
-        recalled = await pipeline.rerank_context(body.message, body.memory_snippets, top_n=6)
+        kgk_snippets = campaign_scope.recall_recent(limit=12)
+        combined_snippets = list(body.memory_snippets) + [s for s in kgk_snippets if s not in body.memory_snippets]
+        recalled = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
         recent = get_recent_history(db, limit=10)
         history_text = "\n".join(f"{m.role}: {m.content}" for m in recent)
         snapshot = _snapshot(player_id=body.player_id)
+        _, current_loc = _load_player()
 
         async def _sse():
             meta = {"type": "meta", "intent": intent, "roll": roll_outcome.model_dump() if roll_outcome else None}
@@ -269,10 +280,45 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
             full_reply = "".join(collected).strip()
             add_chat_message(db, "user", body.message)
             add_chat_message(db, "assistant", full_reply)
+            campaign_scope.record_turn(
+                player_id=body.player_id,
+                player_input=body.message,
+                dm_reply=full_reply,
+                intent=intent,
+                location=current_loc,
+            )
             chips = await pipeline.suggest_actions(full_reply, ruleset)
             yield f"data: {json.dumps({'type': 'done', 'text': full_reply, 'suggested_actions': chips})}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    @router.post("/dm/start")
+    async def dm_start_story(body: StartStoryBody, request: Request):
+        _check_invite_token(request)
+        ruleset = _get_ruleset()
+        snapshot = _snapshot(player_id=body.player_id)
+        opening_prompt = (
+            "Drop the player straight into an unforgettable *in medias res* opening scene "
+            "(2 short, vivid paragraphs). Give them immediate sensory tension, one memorable NPC "
+            "or threat already in motion, and end on a sharp choice. No preamble.\n\n"
+            f"World / Hook: {body.world_idea or ruleset.genre}\n\n"
+            f"{snapshot}"
+        )
+        text = await llm_router.generate_text(
+            opening_prompt,
+            task_type="story",
+            system_prompt=pipeline.build_system_prompt(ruleset),
+            model_override=ruleset.voice.dm_voice_model.strip() or None,
+        )
+        add_chat_message(db, "assistant", text)
+        campaign_scope.record_turn(
+            player_id=body.player_id,
+            player_input="[STORY_START]",
+            dm_reply=text,
+            intent="story_start",
+        )
+        chips = await pipeline.suggest_actions(text, ruleset)
+        return {"text": text, "suggested_actions": chips}
 
     @router.post("/dm/recap")
     async def dm_recap(request: Request):

@@ -129,11 +129,51 @@ export default function ChatPanel() {
     }
   };
 
+  const handleStartStory = async () => {
+    if (loading) return;
+    setLoading(true);
+    setSuggestions([]);
+    try {
+      const playerId = localStorage.getItem('dnd_player_id') || 'player_1';
+      const genre = localStorage.getItem('dnd_genre') || '';
+      const res = await fetch(`${API}/api/v2/dm/start`, {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ world_idea: genre, player_id: playerId }),
+      });
+      if (!res.ok) throw new Error('Could not start story');
+      const data = await res.json();
+      setMessages([{ role: 'dm', content: data.text }]);
+      if (data.suggested_actions?.length) setSuggestions(data.suggested_actions);
+    } catch {
+      setMessages(prev => [...prev, { role: 'dm', content: 'Could not launch the opening scene. Check your API key and connection.' }]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="glass-panel chat-container">
       <div className="app-header">
         <h1>Dungeon Master</h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            type="button"
+            onClick={handleStartStory}
+            disabled={loading}
+            style={{
+              padding: '5px 10px',
+              borderRadius: '6px',
+              border: '1px solid rgba(139,92,246,0.35)',
+              background: 'rgba(139,92,246,0.18)',
+              color: 'var(--text-primary)',
+              fontSize: '0.75rem',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            Start Story
+          </button>
           <div className="indicator-ok"></div>
           <span style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>Ready</span>
         </div>

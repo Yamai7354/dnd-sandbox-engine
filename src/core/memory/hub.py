@@ -130,6 +130,60 @@ class CampaignMemoryScope:
     def save_networkx_graph(self) -> Path:
         return export_networkx_graph(self.build_networkx_graph(), self.graph_path)
 
+    def record_turn(
+        self,
+        *,
+        player_id: str,
+        player_input: str,
+        dm_reply: str,
+        intent: str = "roleplay",
+        location: str = "",
+    ) -> None:
+        """Persist a compact turn event into the campaign's KGK namespace & NetworkX graph."""
+        try:
+            from models.statement import Provenance, StatementCreate
+
+            summary = " ".join((dm_reply or "").split())[:260]
+            action = " ".join((player_input or "").split())[:140]
+            if not summary and not action:
+                return
+            self.campaign_scope.ingest(
+                StatementCreate(
+                    subject=f"player:{_slug(player_id)}",
+                    relation=f"acted_{_slug(intent)}",
+                    object=f"event:{summary[:80] or action[:80]}",
+                    namespace=self.campaign_ns,
+                    provenance=Provenance(source="dnd_dm_v2"),
+                    properties={
+                        "player_input": action,
+                        "dm_summary": summary,
+                        "intent": intent,
+                        "location": location,
+                    },
+                )
+            )
+            self.save_networkx_graph()
+        except Exception as exc:
+            print(f"[KGK] record_turn skipped ({exc})")
+
+    def recall_recent(self, *, limit: int = 12) -> list[str]:
+        """Return compact text snippets from the campaign's KGK namespace for reranking."""
+        try:
+            results = self.campaign_scope.query()
+            snippets: list[str] = []
+            for res in results[-limit:]:
+                stmt = getattr(res, "statement", None)
+                props = getattr(stmt, "properties", None) or {}
+                dm_sum = props.get("dm_summary")
+                p_in = props.get("player_input")
+                if dm_sum:
+                    loc = f"[{props['location']}] " if props.get("location") else ""
+                    snippets.append(f"{loc}{p_in} -> {dm_sum}" if p_in else f"{loc}{dm_sum}")
+            return snippets
+        except Exception as exc:
+            print(f"[KGK] recall_recent skipped ({exc})")
+            return []
+
 
 class CampaignMemoryHub:
     """Trusted owner of a campaign-isolated KGK kernel + optional Qdrant store."""

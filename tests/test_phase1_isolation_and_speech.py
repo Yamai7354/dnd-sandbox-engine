@@ -51,3 +51,20 @@ def test_speech_sanitization_and_cue_settings():
 def test_openrouter_extra_body_only_applies_to_openrouter():
     assert openrouter_extra_body("https://openrouter.ai/api/v1") == {"reasoning": {"enabled": False}}
     assert openrouter_extra_body("http://127.0.0.1:1234/v1") == {}
+
+
+def test_campaign_scope_record_and_recall_turn(tmp_path):
+    hub = CampaignMemoryHub("recall-test", data_root=tmp_path, qdrant_url="", use_memory_only=True)
+    scope = hub.issue_campaign("testworld")
+    scope.record_turn(
+        player_id="player_1",
+        player_input="I bribe the gate guard.",
+        dm_reply="The guard pockets the silver and waves you into the rain.",
+        intent="persuade",
+        location="North Gate",
+    )
+    snippets = scope.recall_recent(limit=5)
+    assert len(snippets) == 1
+    assert "North Gate" in snippets[0]
+    assert "bribe the gate guard" in snippets[0]
+    assert scope.graph_path.exists()
