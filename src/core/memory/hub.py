@@ -244,6 +244,18 @@ class CampaignMemoryScope:
 
             if not getattr(episode, "channels", None):
                 return False
+            # Anchor the episode to the player (and location) so it's never a floating island
+            ep_entity = EntityCreate(label=episode.episode_id, type="Event", namespace=self.campaign_ns)
+            self.campaign_scope.ingest(
+                StatementCreate(
+                    subject=EntityCreate(label=f"player:{_slug(episode.player_id)}", type="Player", namespace=self.campaign_ns),
+                    relation=RelationCreate(label="experienced", type="experienced", namespace=self.campaign_ns),
+                    object=ep_entity,
+                    namespace=self.campaign_ns,
+                    provenance=ProvenanceRecord(source="narrator", source_id=episode.episode_id, extractor="dnd_three_state_admission"),
+                    properties={"episode_id": episode.episode_id, "location": episode.location, "intent": episode.intent},
+                )
+            )
             for rec in episode.channels:
                 self.campaign_scope.ingest(
                     StatementCreate(

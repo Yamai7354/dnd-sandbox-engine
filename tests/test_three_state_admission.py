@@ -41,8 +41,8 @@ def test_wal_mode_enabled_and_record_episode_persists(tmp_path: Path) -> None:
         assert scope.record_episode(ep) is True
 
         graph = load_networkx_graph(hub.graph_path)
-        assert graph.number_of_edges() == 3
-        edge_channels = {d.get("properties", {}).get("channel") for _, _, d in graph.edges(data=True)}
+        assert graph.number_of_edges() == 4
+        edge_channels = {d.get("properties", {}).get("channel") for _, _, d in graph.edges(data=True) if d.get("properties", {}).get("channel")}
         assert edge_channels == {"content", "experience", "perspective"}
 
         recent = scope.recall_recent(limit=6)

@@ -126,27 +126,46 @@ def render_kg_pyvis_html(
     scope = scope if scope in {k for k, _ in FILTER_PRESETS} else "world"
     max_nodes = max(25, min(1200, int(limit or 300)))
 
-    # Select nodes (prioritize Hub / World / Category / non-catalog first)
-    def _priority(item: tuple[str, dict[str, Any]]) -> tuple[int, str]:
-        _, d = item
-        t = str(d.get("type") or "")
-        if t in ("Hub", "World"):
-            return (0, str(d.get("label", "")))
-        if t in ("Category", "Faction", "NPC", "Character", "Quest"):
-            return (1, str(d.get("label", "")))
-        if t in ("Event", "Content", "Experience", "Perspective"):
-            return (2, str(d.get("label", "")))
-        return (3, str(d.get("label", "")))
-
-    candidates = [
-        (nid, attrs)
+    # Select nodes via BFS from Hub/World/Category roots so displayed nodes stay connected
+    # (no orphan ring caused by alphabetical slicing!)
+    matching_ids = {
+        nid
         for nid, attrs in g.nodes(data=True)
         if _node_matches(attrs, scope)
         and (not q_low or q_low in str(attrs.get("label", "")).lower() or q_low in str(attrs.get("type", "")).lower())
+    }
+    root_ids = [
+        nid
+        for nid in matching_ids
+        if str(g.nodes[nid].get("type") or "") in ("Hub", "World", "Category")
     ]
-    candidates.sort(key=_priority)
-    selected = candidates[:max_nodes]
-    selected_ids = {nid for nid, _ in selected}
+    root_ids.sort(key=lambda nid: (0 if g.nodes[nid].get("type") == "Hub" else 1 if g.nodes[nid].get("type") == "World" else 2, str(g.nodes[nid].get("label", ""))))
+
+    selected_ids: set[str] = set()
+    if root_ids and not q_low:
+        und = g.to_undirected()
+        queue = list(root_ids)
+        while queue and len(selected_ids) < max_nodes:
+            cur = queue.pop(0)
+            if cur in selected_ids or cur not in matching_ids:
+                continue
+            selected_ids.add(cur)
+            for nbr in und.neighbors(cur):
+                if nbr in matching_ids and nbr not in selected_ids:
+                    queue.append(nbr)
+        # If disconnected components remain (e.g. standalone episodes), fill up to limit
+        if len(selected_ids) < max_nodes:
+            for nid in sorted(matching_ids):
+                if nid not in selected_ids:
+                    selected_ids.add(nid)
+                if len(selected_ids) >= max_nodes:
+                    break
+    else:
+        for nid in sorted(matching_ids)[:max_nodes]:
+            selected_ids.add(nid)
+
+    candidates = [(nid, g.nodes[nid]) for nid in matching_ids]
+    selected = [(nid, g.nodes[nid]) for nid in selected_ids]
 
     net = Network(height="calc(100vh - 64px)", width="100%", bgcolor="#0b0e14", font_color="#e2e8f0", directed=True)
     net.barnes_hut(gravity=-8000, central_gravity=0.35, spring_length=130, spring_strength=0.04, damping=0.12)
