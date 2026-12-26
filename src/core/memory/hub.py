@@ -181,7 +181,9 @@ class CampaignMemoryScope:
             return []
 
     def save_networkx_graph(self) -> Path:
-        return export_networkx_graph(self.build_networkx_graph(), self.graph_path)
+        # Always include dnd:hub and dnd:catalog so gameplay turns never overwrite them out of graph.json
+        export_ns = list(dict.fromkeys(["dnd:hub", "dnd:catalog", *self.visible_namespaces()]))
+        return export_networkx_graph(_project_kernel_to_networkx(self._kernel, export_ns), self.graph_path)
 
     def record_turn(
         self,

@@ -270,10 +270,24 @@ def render_kg_pyvis_html(
             )
 
         edge_count = 0
+        nodes_with_parent: set[str] = set()
         for u, v, data in g.edges(data=True):
             if u in selected_ids and v in selected_ids:
                 rel = str(data.get("relation") or data.get("label") or (data.get("properties") or {}).get("channel") or "")
                 net.add_edge(str(u), str(v), title=html.escape(rel), label=rel[:16] if len(selected) <= 100 else "", color="#334155")
+                nodes_with_parent.add(str(v))
+                edge_count += 1
+
+        # Visually anchor older unanchored episodes (created before player edges) to a single hub node
+        orphan_events = [
+            nid for nid, attrs in selected
+            if str(attrs.get("type") or "") == "Event" and str(nid) not in nodes_with_parent
+        ]
+        if orphan_events:
+            anchor_id = "anchor:episodes"
+            net.add_node(anchor_id, label="Episodes Hub", title="All promoted campaign episodes", color="#22d3ee", size=24, shape="dot", group="Event")
+            for eid in orphan_events:
+                net.add_edge(anchor_id, str(eid), title="episode", color="#1e3a5f")
                 edge_count += 1
 
     base_html = net.generate_html(notebook=False)
