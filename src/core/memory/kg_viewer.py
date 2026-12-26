@@ -47,13 +47,14 @@ NODE_COLORS: dict[str, str] = {
 }
 
 FILTER_PRESETS: tuple[tuple[str, str], ...] = (
+    ("overview", "Hub Overview"),
     ("world", "World & Story"),
-    ("all", "All (capped)"),
     ("catalog", "Catalog"),
     ("monsters", "Monsters"),
     ("equipment", "Gear"),
     ("magic", "Magic"),
     ("episodes", "Episodes"),
+    ("all", "All (capped)"),
 )
 
 
@@ -111,10 +112,73 @@ def get_kg_stats(graph_path: Path) -> dict[str, Any]:
     }
 
 
+def _build_overview_graph(g) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, str, str]]]:
+    """Build the clean hub-and-spoke skeleton matching the architecture diagram with live counts."""
+    cat_counts: Counter[str] = Counter()
+    world_counts: Counter[str] = Counter()
+    episode_count = 0
+    for _nid, d in g.nodes(data=True):
+        ns = str(d.get("namespace") or "")
+        t = str(d.get("type") or "")
+        if ns == "dnd:catalog" and t not in ("Category", "Hub", "World"):
+            cat_counts[t] += 1
+        elif ns.startswith("dnd:world:") and t not in ("Category", "Hub", "World"):
+            world_counts[t] += 1
+        elif t == "Event":
+            episode_count += 1
+
+    nodes: list[tuple[str, dict[str, Any]]] = [
+        ("hub:dnd", {"label": "dnd hub", "type": "Hub", "namespace": "dnd:hub"}),
+        ("world:default", {"label": "World: default", "type": "World", "namespace": "dnd:world:default"}),
+        ("cat:shared", {"label": "Shared Catalog", "type": "Category", "namespace": "dnd:catalog"}),
+        ("cat:monsters", {"label": f"Monsters ({cat_counts['Monster']})", "type": "Monster", "namespace": "dnd:catalog"}),
+        ("cat:equipment", {"label": "Equipment", "type": "Equipment", "namespace": "dnd:catalog"}),
+        ("cat:items", {"label": f"Items ({cat_counts['Item']})", "type": "Item", "namespace": "dnd:catalog"}),
+        ("cat:weapons", {"label": f"Weapons ({cat_counts['Weapon']})", "type": "Weapon", "namespace": "dnd:catalog"}),
+        ("cat:armor", {"label": f"Armor ({cat_counts['Armor']})", "type": "Armor", "namespace": "dnd:catalog"}),
+        ("cat:magic", {"label": f"Magic ({cat_counts['Magic']})", "type": "Magic", "namespace": "dnd:catalog"}),
+        ("cat:skills", {"label": f"Skills ({cat_counts['Skill']})", "type": "Skill", "namespace": "dnd:catalog"}),
+        ("cat:conditions", {"label": f"Conditions ({cat_counts['Condition']})", "type": "Condition", "namespace": "dnd:catalog"}),
+        ("cat:classes", {"label": f"Classes ({cat_counts['Class']})", "type": "Class", "namespace": "dnd:catalog"}),
+        ("cat:races", {"label": f"Races ({cat_counts['Race']})", "type": "Race", "namespace": "dnd:catalog"}),
+        ("cat:feats", {"label": f"Feats ({cat_counts['Feat']})", "type": "Feat", "namespace": "dnd:catalog"}),
+        ("cat:backgrounds", {"label": f"Backgrounds ({cat_counts['Background']})", "type": "Background", "namespace": "dnd:catalog"}),
+        ("cat:archetypes", {"label": f"Archetypes ({cat_counts['Archetype']})", "type": "Archetype", "namespace": "dnd:catalog"}),
+        ("w:factions", {"label": f"Factions ({world_counts['Faction']})", "type": "Faction", "namespace": "dnd:world:default"}),
+        ("w:npcs", {"label": f"NPCs ({world_counts['NPC']})", "type": "NPC", "namespace": "dnd:world:default"}),
+        ("w:characters", {"label": f"Characters ({world_counts['Character']})", "type": "Character", "namespace": "dnd:world:default"}),
+        ("w:quests", {"label": f"Quests ({world_counts['Quest']})", "type": "Quest", "namespace": "dnd:world:default"}),
+        ("w:episodes", {"label": f"Episodes ({episode_count})", "type": "Event", "namespace": "dnd:campaign:default"}),
+    ]
+    edges: list[tuple[str, str, str]] = [
+        ("hub:dnd", "world:default", "has_world"),
+        ("hub:dnd", "cat:shared", "has_catalog"),
+        ("world:default", "w:factions", "has_factions"),
+        ("world:default", "w:npcs", "has_npcs"),
+        ("world:default", "w:characters", "has_characters"),
+        ("world:default", "w:quests", "has_quests"),
+        ("world:default", "w:episodes", "has_episodes"),
+        ("cat:shared", "cat:monsters", "contains"),
+        ("cat:shared", "cat:equipment", "contains"),
+        ("cat:equipment", "cat:items", "contains"),
+        ("cat:equipment", "cat:weapons", "contains"),
+        ("cat:equipment", "cat:armor", "contains"),
+        ("cat:shared", "cat:magic", "contains"),
+        ("cat:shared", "cat:skills", "contains"),
+        ("cat:shared", "cat:conditions", "contains"),
+        ("cat:shared", "cat:classes", "contains"),
+        ("cat:shared", "cat:races", "contains"),
+        ("cat:shared", "cat:feats", "contains"),
+        ("cat:shared", "cat:backgrounds", "contains"),
+        ("cat:shared", "cat:archetypes", "contains"),
+    ]
+    return nodes, edges
+
+
 def render_kg_pyvis_html(
     graph_path: Path,
     *,
-    scope: str = "world",
+    scope: str = "overview",
     limit: int = 300,
     query: str = "",
 ) -> str:
@@ -123,74 +187,94 @@ def render_kg_pyvis_html(
 
     g = load_networkx_graph(graph_path)
     q_low = (query or "").strip().lower()
-    scope = scope if scope in {k for k, _ in FILTER_PRESETS} else "world"
+    scope = scope if scope in {k for k, _ in FILTER_PRESETS} else "overview"
     max_nodes = max(25, min(1200, int(limit or 300)))
-
-    # Select nodes via BFS from Hub/World/Category roots so displayed nodes stay connected
-    # (no orphan ring caused by alphabetical slicing!)
-    matching_ids = {
-        nid
-        for nid, attrs in g.nodes(data=True)
-        if _node_matches(attrs, scope)
-        and (not q_low or q_low in str(attrs.get("label", "")).lower() or q_low in str(attrs.get("type", "")).lower())
-    }
-    root_ids = [
-        nid
-        for nid in matching_ids
-        if str(g.nodes[nid].get("type") or "") in ("Hub", "World", "Category")
-    ]
-    root_ids.sort(key=lambda nid: (0 if g.nodes[nid].get("type") == "Hub" else 1 if g.nodes[nid].get("type") == "World" else 2, str(g.nodes[nid].get("label", ""))))
-
-    selected_ids: set[str] = set()
-    if root_ids and not q_low:
-        und = g.to_undirected()
-        queue = list(root_ids)
-        while queue and len(selected_ids) < max_nodes:
-            cur = queue.pop(0)
-            if cur in selected_ids or cur not in matching_ids:
-                continue
-            selected_ids.add(cur)
-            for nbr in und.neighbors(cur):
-                if nbr in matching_ids and nbr not in selected_ids:
-                    queue.append(nbr)
-        # If disconnected components remain (e.g. standalone episodes), fill up to limit
-        if len(selected_ids) < max_nodes:
-            for nid in sorted(matching_ids):
-                if nid not in selected_ids:
-                    selected_ids.add(nid)
-                if len(selected_ids) >= max_nodes:
-                    break
-    else:
-        for nid in sorted(matching_ids)[:max_nodes]:
-            selected_ids.add(nid)
-
-    candidates = [(nid, g.nodes[nid]) for nid in matching_ids]
-    selected = [(nid, g.nodes[nid]) for nid in selected_ids]
 
     net = Network(height="calc(100vh - 64px)", width="100%", bgcolor="#0b0e14", font_color="#e2e8f0", directed=True)
     net.barnes_hut(gravity=-8000, central_gravity=0.35, spring_length=130, spring_strength=0.04, damping=0.12)
 
-    for nid, attrs in selected:
-        ntype = str(attrs.get("type") or "Entity")
-        label = str(attrs.get("label") or nid)
-        color = NODE_COLORS.get(ntype, "#64748b")
-        size = 30 if ntype in ("Hub", "World") else 20 if ntype in ("Category", "Faction", "Character", "Quest") else 14
-        net.add_node(
-            str(nid),
-            label=label[:28],
-            title=_format_tooltip(str(nid), attrs),
-            color=color,
-            size=size,
-            shape="dot",
-            group=ntype,
-        )
+    if scope == "overview" and not q_low:
+        selected, ov_edges = _build_overview_graph(g)
+        candidates = selected
+        for nid, attrs in selected:
+            ntype = str(attrs.get("type") or "Entity")
+            label = str(attrs.get("label") or nid)
+            color = NODE_COLORS.get(ntype, "#64748b")
+            size = 38 if ntype == "Hub" else 30 if ntype == "World" else 24 if label == "Shared Catalog" or label == "Equipment" else 19
+            net.add_node(
+                str(nid),
+                label=label,
+                title=_format_tooltip(str(nid), attrs),
+                color=color,
+                size=size,
+                shape="dot",
+                group=ntype,
+            )
+        for u, v, rel in ov_edges:
+            net.add_edge(u, v, title=rel, label=rel, color="#475569")
+        edge_count = len(ov_edges)
+    else:
+        # Select nodes via BFS from Hub/World/Category roots so displayed nodes stay connected
+        # (no orphan ring caused by alphabetical slicing!)
+        matching_ids = {
+            nid
+            for nid, attrs in g.nodes(data=True)
+            if _node_matches(attrs, scope)
+            and (not q_low or q_low in str(attrs.get("label", "")).lower() or q_low in str(attrs.get("type", "")).lower())
+        }
+        root_ids = [
+            nid
+            for nid in matching_ids
+            if str(g.nodes[nid].get("type") or "") in ("Hub", "World", "Category")
+        ]
+        root_ids.sort(key=lambda nid: (0 if g.nodes[nid].get("type") == "Hub" else 1 if g.nodes[nid].get("type") == "World" else 2, str(g.nodes[nid].get("label", ""))))
 
-    edge_count = 0
-    for u, v, data in g.edges(data=True):
-        if u in selected_ids and v in selected_ids:
-            rel = str(data.get("relation") or data.get("label") or (data.get("properties") or {}).get("channel") or "")
-            net.add_edge(str(u), str(v), title=html.escape(rel), label=rel[:16] if len(selected) <= 100 else "", color="#334155")
-            edge_count += 1
+        selected_ids: set[str] = set()
+        if root_ids and not q_low:
+            und = g.to_undirected()
+            queue = list(root_ids)
+            while queue and len(selected_ids) < max_nodes:
+                cur = queue.pop(0)
+                if cur in selected_ids or cur not in matching_ids:
+                    continue
+                selected_ids.add(cur)
+                for nbr in und.neighbors(cur):
+                    if nbr in matching_ids and nbr not in selected_ids:
+                        queue.append(nbr)
+            if len(selected_ids) < max_nodes:
+                for nid in sorted(matching_ids):
+                    if nid not in selected_ids:
+                        selected_ids.add(nid)
+                    if len(selected_ids) >= max_nodes:
+                        break
+        else:
+            for nid in sorted(matching_ids)[:max_nodes]:
+                selected_ids.add(nid)
+
+        candidates = [(nid, g.nodes[nid]) for nid in matching_ids]
+        selected = [(nid, g.nodes[nid]) for nid in selected_ids]
+
+        for nid, attrs in selected:
+            ntype = str(attrs.get("type") or "Entity")
+            label = str(attrs.get("label") or nid)
+            color = NODE_COLORS.get(ntype, "#64748b")
+            size = 30 if ntype in ("Hub", "World") else 20 if ntype in ("Category", "Faction", "Character", "Quest") else 14
+            net.add_node(
+                str(nid),
+                label=label[:28],
+                title=_format_tooltip(str(nid), attrs),
+                color=color,
+                size=size,
+                shape="dot",
+                group=ntype,
+            )
+
+        edge_count = 0
+        for u, v, data in g.edges(data=True):
+            if u in selected_ids and v in selected_ids:
+                rel = str(data.get("relation") or data.get("label") or (data.get("properties") or {}).get("channel") or "")
+                net.add_edge(str(u), str(v), title=html.escape(rel), label=rel[:16] if len(selected) <= 100 else "", color="#334155")
+                edge_count += 1
 
     base_html = net.generate_html(notebook=False)
 

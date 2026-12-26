@@ -36,5 +36,10 @@ def test_pyvis_kg_viewer_renders_stats_and_html(tmp_path: Path) -> None:
         assert "D&amp;D Knowledge Graph" in html_doc
         assert "Thornwake" in html_doc
         assert "Elara" in html_doc
+
+        overview_doc = render_kg_pyvis_html(hub.graph_path, scope="overview")
+        assert "dnd hub" in overview_doc
+        assert "Shared Catalog" in overview_doc
+        assert "World: default" in overview_doc
     finally:
         hub.close()

@@ -898,7 +898,7 @@ def build_v2_router(*, db, llm_router, inventory_engine) -> APIRouter:
         return get_kg_stats(memory_hub.graph_path)
 
     @router.get("/kg/view", response_class=HTMLResponse)
-    async def kg_view(scope: str = "world", limit: int = 300, q: str = ""):
+    async def kg_view(scope: str = "overview", limit: int = 300, q: str = ""):
         return HTMLResponse(render_kg_pyvis_html(memory_hub.graph_path, scope=scope, limit=limit, query=q))
 
     @router.get("/diagnostics")

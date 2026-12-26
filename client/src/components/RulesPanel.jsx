@@ -577,7 +577,7 @@ export default function RulesPanel() {
             <button type="button" onClick={loadDiagnostics} style={btnStyle()}>Refresh</button>
           )}
           <a
-            href="/api/v2/kg/view?scope=world"
+            href="/api/v2/kg/view?scope=overview"
             target="_blank"
             rel="noreferrer"
             style={{ ...btnStyle('rgba(16,185,129,0.18)'), textDecoration: 'none' }}
