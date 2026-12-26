@@ -190,7 +190,14 @@ def render_kg_pyvis_html(
     scope = scope if scope in {k for k, _ in FILTER_PRESETS} else "overview"
     max_nodes = max(25, min(1200, int(limit or 300)))
 
-    net = Network(height="calc(100vh - 64px)", width="100%", bgcolor="#0b0e14", font_color="#e2e8f0", directed=True)
+    net = Network(
+        height="calc(100vh - 64px)",
+        width="100%",
+        bgcolor="#0b0e14",
+        font_color="#e2e8f0",
+        directed=True,
+        cdn_resources="in_line",
+    )
     net.barnes_hut(gravity=-8000, central_gravity=0.35, spring_length=130, spring_strength=0.04, damping=0.12)
 
     if scope == "overview" and not q_low:
@@ -291,6 +298,7 @@ def render_kg_pyvis_html(
                 edge_count += 1
 
     base_html = net.generate_html(notebook=False)
+    base_html = base_html.replace('<script src="lib/bindings/utils.js"></script>', "")
 
     # Inject a crisp dark toolbar with scope filters + search box + live counts
     nav_links = "".join(
