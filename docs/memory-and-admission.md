@@ -1,64 +1,80 @@
 # Three-State Memory, Admission & Compaction
 
-Implementations:
-- [`src/core/memory/three_state.py`](../src/core/memory/three_state.py)
-- [`src/core/memory/hub.py`](../src/core/memory/hub.py)
-- [`src/core/story_director.py`](../src/core/story_director.py)
+Implementation: `memory/three_state.py`, `memory/hub.py`,
+`story_director.py`, and the streaming turn route.
 
-## 1. Three-State Episode Contracts
-
-Each promoted campaign episode shares one stable `episode_id` and stores three
-distinct typed channels (`MemoryChannel`):
-
-| Channel | Owner | Purpose |
-| :--- | :--- | :--- |
-| `CONTENT` | `world` | Observable actions, rolls, outcomes, and state changes (no invented feelings). |
-| `EXPERIENCE` | `player_id` | Lived quality: scene mood, tension, and immediate reaction. |
-| `PERSPECTIVE` | `player_id` | Interpreted meaning. Versioned with `is_current` and `supersedes_id`. |
-
-When a later twist reframes an event, `MemoryEpisode.add_perspective_revision()`
-marks the earlier interpretation `is_current=False` (preserved as history) and
-attaches the new one as `is_current=True` with `supersedes_id` pointing back.
-`recall_recent()` and `recall_episodes_for_reflection()` skip superseded
-perspectives so "believed then" never leaks as "believes now."
-
-Qdrant payloads (`to_embedding_payload()`) act strictly as a **semantic index**
-back to durable `episode_id` / `record_id` values — never as the source of truth.
-
-## 2. Staged Memory Admission (`propose → commit`)
-
-Casual tavern banter stays in disposable `recent_history` instead of cluttering
-the knowledge graph or vector store. `evaluate_turn_admission()` promotes a turn
-only when one of these holds:
-
-1. A server-side dice roll occurred (`dice_outcome`).
-2. The Story Director updated/ticked clocks (`director_beat`).
-3. Intent is consequential (`combat`, `investigate`, `persuade`, `cast`,
-   `use_item`, `travel`, `rule_change`).
-4. The local Decision gate (`:8090`) answers `yes` for ambiguous roleplay
-   (promises, secrets, discoveries, relationship shifts).
-
-## 3. SQLite WAL Mode
-
-`CampaignMemoryHub._build_persistent_kernel()` enables:
-```sql
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
+```mermaid
+flowchart TD
+    Turn["Completed narrated turn"] --> Chat[("chat_history<br/>all exchanges")]
+    Turn --> Gate{"Roll, director/clock update,<br/>consequential intent or local yes?"}
+    Gate -->|No| Short["No durable episode<br/>chat still persisted"]
+    Gate -->|Yes| E["MemoryEpisode"]
+    E --> C["CONTENT<br/>world"]
+    E --> X["EXPERIENCE<br/>player"]
+    E --> P["PERSPECTIVE<br/>player"]
+    C & X & P --> KG[("KGK SQLite")]
+    C & X & P --> Embed["Embedding client"]
+    Embed --> Q[("Qdrant index if available")]
+    KG --> Projection["graph.json"]
+    KG --> Reflect["Grouped reflection / compaction"]
+    Reflect --> Digest[("Director chapter digests")]
+    Chat --> Recall["Next turn recall"]
+    KG --> Recall
+    Q --> Recall
+    Digest --> Recall
 ```
-on the shared `kgk.db` connection so bulk seeding and turn writes stay fast
-without blocking concurrent reads.
 
-## 4. Non-Destructive Episode Compaction
+## Episode contract
 
-Long campaigns accumulate hundreds of turns. `compact_old_episodes()` keeps
-active context sharp without deleting history:
+One stable episode ID groups three typed records:
 
-- Raw three-state episodes stay permanently in `kgk.db`.
-- The newest **6** episodes remain in full detail for reflection.
-- Once **4+** uncompacted older episodes exist (batches up to 10), `HELPER_MODEL`
-  writes a single 2–4 sentence chapter digest appended to
-  `DirectorNotes.chapter_summaries`, and records their IDs in
-  `DirectorNotes.compacted_episode_ids` so nothing is double-compacted.
-- If `chapter_summaries` exceeds **12**, the oldest chapter rolls into
-  `DirectorNotes.campaign_arc_recap` (capped at 1,200 chars), keeping prompt
-  size strictly bounded even on a 500-turn campaign.
+| Channel | Owner | Stored meaning |
+| --- | --- | --- |
+| CONTENT | world | Truncated action, roll summary if any, narrated result |
+| EXPERIENCE | player ID | Scene tone and constructed experience text |
+| PERSPECTIVE | player ID | Constructed interpretation of action and result |
+
+These are template-formatted records, not verified factual extraction or
+independently simulated experiences. KGK stores the player-to-event anchor
+and event-to-channel relations, with text/metadata on statement properties.
+Location is recorded as metadata. Opening scenes use a separate legacy
+recording method. Qdrant stores indexed text and episode/record metadata.
+
+`MemoryEpisode.add_perspective_revision()` supports versioning
+(`is_current`, `supersedes_id`). KG recent and reflection recall skip
+superseded records; automatic revision detection and vector invalidation
+are not wired into the turn loop. Semantic search returns indexed snippets
+without checking current revision against KGK.
+
+## Admission order
+
+`evaluate_turn_admission()` prioritizes a roll summary, director/clock
+update, consequential intent (combat, investigate, persuade, cast, use_item,
+travel, rule_change), then optional local yes/no classification for other
+beats. Casual chat remains in SQL chat history but is not promoted.
+Because quiet turns can trigger director updates, they can also be promoted.
+
+The proposal and persistence are separate steps, not a transaction:
+`record_episode()` reports success/failure, but the route does not check that
+return before indexing or reporting `memory_promoted`. A promotion flag is
+therefore evidence of admission, not confirmation of a durable commit.
+
+## Recall and compaction
+
+The turn route reads last 10 chat messages, up to eight recent KG snippets,
+up to eight vector hits and locality context. Pinned lore bypasses the
+merged six-candidate rerank limit. On replans, grouped episode reflection
+includes recent visited locations and up to eight un-compacted episodes.
+
+Compaction keeps six recent un-compacted episodes out of the older batch;
+once at least four eligible older episodes exist, at most ten are summarized
+into one digest capped at 600 characters. At most twelve digests remain;
+older digests roll into a 1,200-character recap. Raw episodes are not
+deleted by compaction. Chat history and compacted-ID lists are not globally
+bounded by this process.
+
+KGK uses WAL and synchronous=NORMAL. Qdrant may be unavailable and recall
+then falls back to the available sources; this is not independent backup.
+Reset removes selected KG entities/relations/statements, but does not
+explicitly delete their vector records. Named saves, undo and export do not
+restore the complete memory state.

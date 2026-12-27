@@ -1,36 +1,36 @@
 # Documentation Index
 
-Reference docs for the D&D Sandbox v2 engine (`e:\ai\dnd`).
+Source baseline: commit `c5170c1`, reviewed 2026-12-26. The documentation
+describes the checked-in implementation, not live inference availability or
+a verified end-to-end demonstration.
 
-## Core Guides
+| Guide | Contents |
+| --- | --- |
+| [Architecture](architecture.md) | System, turn sequence, state ownership, runtime services |
+| [Repository map](repository-map.md) | Source modules, frontend, every mounted API group, tests |
+| [Knowledge graph](kg-contracts.md) | Contracts, catalog, projection and viewer |
+| [Memory and admission](memory-and-admission.md) | Recall, episode promotion and compaction |
+| [Story Director](story-director.md) | Genesis, private context, faction changes and clocks |
+| [World generation and rules](world-generator-and-rules.md) | Genre, characters, rulesets and mechanics |
+| [Sandbox readiness](sandbox-readiness.md) | Implemented vs partial vs proposed; path from chat to game |
+| [Implementation backlog](tickets/README.md) | 22 ordered local tickets, dependencies, acceptance tests and showcase gates |
+| [World Genesis & Emergence](world-genesis.md) | Hierarchical generation, compiler, history and subjective NPC knowledge |
+| [NOESIS Asset Workshop](artwork-workshop.md) | Local artwork, discovery-safe prompts, manual imports, reusable image library and scene display |
+| [NOESIS launch flow](noesis-launch-flow.md) | Main menu, adventure selection, isolated world launch and resume |
+| [Stoneglass opening](stoneglass-opening.md) | Interactive scene, physical clues, merchant, creature encounter, branch resolution and artwork |
 
-- **[architecture.md](architecture.md)** — Full system map, services/ports,
-  turn cycle, MAR `ContextPipeline`, and isolation guarantees.
-- **[kg-contracts.md](kg-contracts.md)** — Hub-and-spoke knowledge graph
-  schema, `dnd:` namespace rules, dataset compatibility, third-party switch,
-  and seeding commands.
-- **[memory-and-admission.md](memory-and-admission.md)** — Three-state memory
-  embedding contracts (`CONTENT` / `EXPERIENCE` / `PERSPECTIVE`), staged
-  `propose → commit` admission, WAL mode, and non-destructive compaction.
-- **[story-director.md](story-director.md)** — Session Zero Genesis Pass,
-  private DM notebook injection, reflection, compaction, and off-screen
-  clock-ticking loop.
-- **[world-generator-and-rules.md](world-generator-and-rules.md)** —
-  Genre-agnostic World Generator, declarative `RuleSet` presets/patches,
-  semantic World Lorebook, and Decision-gated rule flexibility.
+## Running
 
-## Quickstart
+- `start.bat`: build client, probe services, optionally start tunnel, run API.
+- `cd client; npm run build`: frontend build.
+- `uv run --no-sync python scripts/seed_kg.py --dry-run`: catalog preview.
+- `uv run --no-sync python scripts/seed_kg.py --fetch-srd`: explicit catalog download/seed; not needed for documentation.
 
-```powershell
-# Start frontend build + read-only service checks + FastAPI on :8001
-.\start.bat
+**Caution:** the full pytest suite includes tests importing the actual FastAPI
+app, which creates the runtime DB at `E:/ai/dnd/dnd_state.db`. Isolate the
+database and KG/vector services before running those tests. Also, the Vite
+development proxy currently targets 8000, not this project's 8001.
+Do not start sibling services or run live calls just to inspect the repo.
+Local datasets in `docs/datasets/` are ignored by Git.
 
-# Run the full test suite
-uv run --no-sync pytest tests -q
-
-# Seed the core catalog graph (strict SRD + local CSVs; idempotent)
-uv run --no-sync python scripts/seed_kg.py --fetch-srd
-```
-
-Raw external datasets live locally under `docs/datasets/` and are gitignored
-(`*.csv`, `*.tsv`, `srd/`).
+The root `AUDIT_REPORT.md` is historical v1 material, not current evidence.

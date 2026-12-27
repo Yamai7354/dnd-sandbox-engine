@@ -1,0 +1,26 @@
+# D&D Sandbox
+
+A text-first, AI-driven RPG prototype: create a world, play a character, take
+free-form actions, resolve risks with rules and dice, and influence persistent
+locations, factions and threats. The current build is a turn-driven narrative
+sandbox, not yet an autonomous world simulation or a full tactical game.
+
+## Start here
+
+- [Documentation index](docs/README.md)
+- [Current architecture and turn sequence](docs/architecture.md)
+- [Repository and API map](docs/repository-map.md)
+- [Sandbox game readiness and proposed direction](docs/sandbox-readiness.md)
+- [Implementation backlog](docs/tickets/README.md)
+- [World Genesis & Emergence](docs/world-genesis.md)
+
+Run `start.bat` on Windows from this checkout. It builds the React client,
+checks shared services, optionally opens the configured tunnel and launches
+FastAPI on port 8001. See `.env.example` for configuration; keep `.env` private.
+
+**Testing caution:** some API tests import the live application and use its
+hardcoded runtime database path. Do not run those against an active campaign
+without isolating its data first.
+
+The earlier [audit](AUDIT_REPORT.md) describes the retired v1 architecture;
+use the current docs for v2 implementation decisions.

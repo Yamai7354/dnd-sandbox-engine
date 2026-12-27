@@ -1,4 +1,8 @@
 # AI D&D Engine — Audit Report
+
+> Historical v1 audit. This report references removed endpoints and modules.
+> See [current v2 documentation](docs/README.md) and [sandbox readiness](docs/sandbox-readiness.md) for current source findings.
+
 **Date:** 2026-05-25
 **Scope:** Full-stack review of backend (FastAPI + LLM routing + Neo4j/MGL), frontend (React), and gameplay loop.
 

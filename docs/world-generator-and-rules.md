@@ -1,60 +1,68 @@
-# World Generator, RuleSets & Rule Flexibility
+# World Generator, RuleSets & Character Creation
 
-Implementations:
-- [`src/core/world_generator.py`](../src/core/world_generator.py)
-- [`src/core/ruleset.py`](../src/core/ruleset.py)
-- [`src/core/lorebook.py`](../src/core/lorebook.py)
-- [`src/core/dm_pipeline_v2.py`](../src/core/dm_pipeline_v2.py)
+## World setup routes
 
-## Genre-Agnostic World Generator (`POST /api/v2/world/generate`)
-
-Build a complete, playable world from *any* concept — high fantasy, hard
-sci-fi station, cyberpunk heist, western horror, or cozy mystery — without
-defaulting to medieval swords and goblins.
-
-Request body:
-```json
-{
-  "concept": "Drifting orbital research station with a dead signal",
-  "style": "clipped, claustrophobic, tactile",
-  "world_id": null,
-  "apply_ruleset": true
-}
+```mermaid
+flowchart LR
+    Idea["Concept / genre"] --> Start["POST /dm/start"]
+    Idea --> Gen["POST /world/generate"]
+    Idea --> Pitch["POST /dm/session-zero"]
+    Start --> Blueprint["Lightweight blueprint"]
+    Gen --> Full["GeneratedWorld"]
+    Pitch --> Proposal["Session Zero pitch"]
+    Blueprint --> Notes["Locations, factions, NPCs, quests, clocks"]
+    Full --> Notes
+    Full --> Rule["RuleSet"]
+    Full --> Lore["Lore and custom equipment/threats"]
+    Notes --> DB[("Runtime DB")]
+    Notes --> KG[("KGK world scope")]
+    Rule --> DB
+    Lore --> DB & KG
+    Concept["Character concept"] --> Character["POST /character/generate"]
+    Character --> Sheet["PlayerCharacter"]
+    Sheet --> DB
 ```
 
-One structured `HELPER_MODEL` pass creates and persists:
-- A tailored **`RuleSet`** (custom `core_roll`, `combat_style`, `failure_mode`,
-  `stakes`, custom **attributes** like `PILOT`/`TECH`, custom **meters** like
-  `O2`/`HULL`, and `voice` style) — applied automatically when
-  `apply_ruleset=true`.
-- **`DirectorNotes`** (starting hub, nearby locations, factions, NPCs, secrets,
-  main `story` arc, `side`/`faction` hooks).
-- Starter off-screen **`DynamicClock`s**.
-- Bespoke **`LoreEntry`** records (world rules, tech/magic, secrets).
-- **Custom equipment & threats** projected into `dnd:world:<world_id>`.
-- `use_srd_catalog` flag (defaults to `false` for non-fantasy genres).
+`POST /api/v2/world/generate` accepts concept, style, optional world_id and
+apply_ruleset. A helper generates a structured `GeneratedWorld` with
+genre-specific rules, notebook, clocks, lore, equipment and threats.
+Its `use_srd_catalog` flag signals a preference, but the active turn route
+does not enforce it when adding catalog hints. The world generator writes
+contracts into the generated world namespace; the running router's scope
+remains the configured world, so mismatched IDs can prevent local recall.
+Generation is not a full campaign reset.
 
-## Declarative RuleSets (`src/core/ruleset.py`)
+`POST /api/v2/character/generate` builds a typed character from a concept
+(optionally saves it); `GET /character/archetypes`
+lists catalog archetypes, and `POST /character` saves a supplied sheet.
+Character data is persisted under `active_character`. Main play shows HP,
+death and location, not a full sheet/editor.
 
-5 built-in presets: `dnd_5e_lite`, `narrative_pbta`, `gritty_survival`,
-`mystery_horror`, `freeform`. All dice rolls run server-side via
-`roll_check()`; players can also propose natural-language rule patches via
-`POST /api/v2/ruleset/propose`.
+## Rules and consequences
 
-## Decision-Gated Rule Flexibility
+`RuleSet` supports five presets: `dnd_5e_lite`, `narrative_pbta`,
+`gritty_survival`, `mystery_horror`, `freeform`. It defines dice
+systems, attributes, meters, difficulty bands, combat style, failure mode,
+stakes, rests and voice. Some of these are declarative prompt/configuration
+fields rather than implemented mechanical actions. Rule proposals translate
+natural language into a patch; applying it is a separate operation.
 
-Every turn runs a 5th parallel local Decision gate (`rules_fit` on `:8090`,
-zero extra cloud tokens). When `rules_fit` returns `False` (pure emotional
-beat, narrative transition, or an out-of-genre rule that no longer applies):
+- `roll_check()` implements server-side checks against the chosen dice system.
+- Decision classifies risk, difficulty, rule fit and advantage; if rules do
+  not fit and the player did not request a roll, no check is forced.
+- Failed/high-risk checks can cause actual randomized damage; `plot_armor`
+  bypasses that damage/death path. Zero HP can mark the character dead.
+- The turn snapshot contains character vitals, location, gold/equipped
+  summary, clocks and recent mechanic events.
+- General inventory actions, economy, tactical combat and rest/progression
+  are not wired into the active turn route. Defining a meter or a custom item
+  does not make it automatically executable.
 
-- Forced dice rolls are skipped (unless the player explicitly requested one).
-- A `RULE FLEXIBILITY` note is injected into the DM's private context so it
-  prioritizes natural story flow and player agency over robotic DC checks.
-- Defaults to `True` when `:8090` is offline so normal rules stay intact.
+## Lorebook
 
-## Dynamic World Lorebook (`src/core/lorebook.py`)
-
-Replaces the retired static Obsidian vault. Supports JSON, SillyTavern dict,
-and Markdown `## Heading` imports via `/api/v2/lore*`. Recall always includes
-`pinned` entries, then semantically reranks the rest via `:8804`
-(`min_score=0.25`, falling back to keyword matching only if offline).
+`lorebook.py` handles JSON, SillyTavern dictionary and Markdown heading
+imports. The standalone semantic recall helper keeps pinned entries then
+reranks with threshold/fallback; the live turn route instead builds a merged
+candidate pool and reranks it, retaining all pinned entries. Lore creation
+and import may also write KG records. Deletion from runtime lore is not a
+guarantee that historical graph records are removed.

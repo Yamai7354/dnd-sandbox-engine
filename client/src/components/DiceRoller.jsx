@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Dices, Swords } from 'lucide-react';
+import { Dices } from 'lucide-react';
 import { apiHeaders } from '../apiHeaders';
 
 const API = '';
@@ -16,7 +16,6 @@ export default function DiceRoller() {
   const [skill, setSkill] = useState('');
   const [dc, setDc] = useState(12);
   const [skillResult, setSkillResult] = useState(null);
-  const [combatStatus, setCombatStatus] = useState(null);
 
   const rollDice = async (sides) => {
     setRolling(true);
@@ -49,7 +48,6 @@ export default function DiceRoller() {
         }
       }
       setTimeout(() => { setResult(data); setRolling(false); }, 250);
-      setCombatStatus(null);
     } catch { setRolling(false); }
   };
 
@@ -78,25 +76,7 @@ export default function DiceRoller() {
         summary: data.summary,
       };
       setTimeout(() => { setSkillResult(normalized); setRolling(false); }, 300);
-      setCombatStatus(null);
     } catch { setRolling(false); }
-  };
-
-  const startCombat = async () => {
-    try {
-      const res = await fetch(`${API}/api/combat/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ difficulty: 'Medium' }),
-      });
-      const data = await res.json();
-      if (data.error) {
-        setCombatStatus({ error: data.error });
-      } else {
-        const firstEnemy = Object.values(data.participants || {}).find(p => !p.is_player);
-        setCombatStatus({ ok: true, enemy: firstEnemy?.name || 'enemy', combatId: data.combat_id });
-      }
-    } catch (err) { console.error(err); }
   };
 
   const inputSm = {

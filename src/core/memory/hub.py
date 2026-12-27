@@ -104,6 +104,7 @@ class CampaignMemoryScope:
     graph_path: Path
     _kernel: KnowledgeGraphKernel
     _qdrant_store: Any = None
+    last_error: str | None = None
 
     def npc_scope(self, npc_id: str, *, actor: str = REGISTRATION_ACTOR) -> Any:
         """Register (if needed) and return a scoped handle for an NPC inside this campaign."""
@@ -136,13 +137,25 @@ class CampaignMemoryScope:
         text: str,
         model: str = "google/embeddinggemma-2",
         metadata: dict[str, Any] | None = None,
+        revision: int | None = None,
+        is_current: bool = True,
     ) -> bool:
         """Upsert a turn/lore vector into the isolated ``dnd_*`` Qdrant collection."""
         if self._qdrant_store is None or not vector:
+            self.last_error = "vector store unavailable" if self._qdrant_store is None else "empty vector"
             return False
         try:
             from embeddings.store import EmbeddingRecord
 
+            payload = {
+                "text": text,
+                "campaign_id": self.campaign_id,
+                "world_id": self.world_id,
+                "is_current": is_current,
+                **(metadata or {}),
+            }
+            if revision is not None:
+                payload["revision"] = revision
             record = EmbeddingRecord(
                 entity_id=entity_id,
                 vector=vector,
@@ -150,33 +163,61 @@ class CampaignMemoryScope:
                 namespace=self.campaign_ns,
                 kind="turn_memory",
                 source="dnd_dm_v2",
-                payload={"text": text, **(metadata or {})},
+                payload=payload,
             )
             self._qdrant_store.upsert(record)
+            self.last_error = None
             return True
         except Exception as exc:
+            self.last_error = f"Qdrant upsert failed: {exc}"
             print(f"[Qdrant] upsert skipped ({exc})")
             return False
 
-    def search_semantic(self, query_vector: list[float], *, top_k: int = 8) -> list[str]:
-        """Semantic search strictly scoped to this campaign's ``dnd:*`` namespaces."""
+    def search_semantic(
+        self,
+        query_vector: list[float],
+        *,
+        top_k: int = 8,
+        retired_world_ids: set[str] | None = None,
+        max_revision: int | None = None,
+    ) -> list[str]:
+        """Semantic search strictly scoped to this campaign's ``dnd:*`` namespaces.
+
+        Filters out superseded perspectives (``is_current=False``), retired worlds,
+        and vectors written after a restored ``max_revision``.
+        """
         if self._qdrant_store is None or not query_vector:
             return []
         try:
             hits = self._qdrant_store.search(
                 query_vector,
                 namespaces=self.visible_namespaces(),
-                top_k=top_k,
+                top_k=max(top_k * 2, top_k),
             )
+            retired = {w.lower() for w in (retired_world_ids or set())}
             snippets: list[str] = []
             for hit in hits:
                 rec = getattr(hit, "record", hit)
                 payload = getattr(rec, "payload", None) or {}
+                if payload.get("is_current", True) is False:
+                    continue
+                hit_world = str(payload.get("world_id") or "").strip().lower()
+                if hit_world and (hit_world in retired or (self.world_id and hit_world != self.world_id.lower())):
+                    continue
+                if max_revision is not None and payload.get("revision") is not None:
+                    try:
+                        if int(payload["revision"]) > max_revision:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
                 txt = str(payload.get("text", "")).strip()
                 if txt:
                     snippets.append(txt)
+                    if len(snippets) >= top_k:
+                        break
             return snippets
         except Exception as exc:
+            self.last_error = f"Qdrant search failed: {exc}"
             print(f"[Qdrant] search skipped ({exc})")
             return []
 
@@ -236,8 +277,22 @@ class CampaignMemoryScope:
         except Exception as exc:
             print(f"[KGK] record_turn skipped ({exc})")
 
-    def record_episode(self, episode: Any) -> bool:
-        """Persist a promoted three-state ``MemoryEpisode`` into KGK + NetworkX."""
+    def _existing_episode_ids(self) -> set[str]:
+        all_stmts = getattr(self._kernel.store, "all_statements", None)
+        if not callable(all_stmts):
+            return set()
+        found: set[str] = set()
+        for stmt in all_stmts():
+            if getattr(stmt, "namespace", None) != self.campaign_ns:
+                continue
+            props = getattr(stmt, "properties", None) or {}
+            eid = props.get("episode_id")
+            if eid:
+                found.add(str(eid))
+        return found
+
+    def record_episode(self, episode: Any, *, revision: int | None = None) -> bool:
+        """Idempotently persist a promoted three-state ``MemoryEpisode`` into KGK + NetworkX."""
         try:
             from models.entity import EntityCreate
             from models.relation import RelationCreate
@@ -245,9 +300,16 @@ class CampaignMemoryScope:
             from provenance.models import ProvenanceRecord
 
             if not getattr(episode, "channels", None):
+                self.last_error = "episode has no channels"
                 return False
+            if episode.episode_id in self._existing_episode_ids():
+                self.last_error = None
+                return True
             # Anchor the episode to the player (and location) so it's never a floating island
             ep_entity = EntityCreate(label=episode.episode_id, type="Event", namespace=self.campaign_ns)
+            base_props = {"episode_id": episode.episode_id, "location": episode.location, "intent": episode.intent}
+            if revision is not None:
+                base_props["revision"] = revision
             self.campaign_scope.ingest(
                 StatementCreate(
                     subject=EntityCreate(label=f"player:{_slug(episode.player_id)}", type="Player", namespace=self.campaign_ns),
@@ -255,10 +317,13 @@ class CampaignMemoryScope:
                     object=ep_entity,
                     namespace=self.campaign_ns,
                     provenance=ProvenanceRecord(source="narrator", source_id=episode.episode_id, extractor="dnd_three_state_admission"),
-                    properties={"episode_id": episode.episode_id, "location": episode.location, "intent": episode.intent},
+                    properties=base_props,
                 )
             )
             for rec in episode.channels:
+                rec_props = rec.to_embedding_payload()
+                if revision is not None:
+                    rec_props["revision"] = revision
                 self.campaign_scope.ingest(
                     StatementCreate(
                         subject=EntityCreate(
@@ -282,12 +347,14 @@ class CampaignMemoryScope:
                             source_id=episode.episode_id,
                             extractor="dnd_three_state_admission",
                         ),
-                        properties=rec.to_embedding_payload(),
+                        properties=rec_props,
                     )
                 )
             self.save_networkx_graph()
+            self.last_error = None
             return True
         except Exception as exc:
+            self.last_error = f"KGK record_episode failed: {exc}"
             print(f"[KGK] record_episode skipped ({exc})")
             return False
 
@@ -299,13 +366,21 @@ class CampaignMemoryScope:
         content: str,
         category: str = "world",
         keywords: list[str] | None = None,
-    ) -> None:
-        """Persist a world lorebook entry into the ``dnd:world:*`` KGK namespace & NetworkX graph."""
+    ) -> bool:
+        """Idempotently persist a world lorebook entry into the ``dnd:world:*`` KGK namespace & NetworkX graph."""
         try:
             from models.entity import EntityCreate
             from models.relation import RelationCreate
             from models.statement import StatementCreate
             from provenance.models import ProvenanceRecord
+
+            all_stmts = getattr(self._kernel.store, "all_statements", None)
+            if callable(all_stmts):
+                for stmt in all_stmts():
+                    if getattr(stmt, "namespace", None) == self.world_ns:
+                        if str((getattr(stmt, "properties", None) or {}).get("entry_id") or "") == str(entry_id):
+                            self.last_error = None
+                            return True
 
             self.world_scope.ingest(
                 StatementCreate(
@@ -324,8 +399,12 @@ class CampaignMemoryScope:
                 )
             )
             self.save_networkx_graph()
+            self.last_error = None
+            return True
         except Exception as exc:
+            self.last_error = f"KGK record_lore failed: {exc}"
             print(f"[KGK] record_lore skipped ({exc})")
+            return False
 
     def recall_recent(self, *, limit: int = 12) -> list[str]:
         """Return compact text snippets from the campaign's KGK namespace for reranking.
@@ -437,7 +516,7 @@ class CampaignMemoryScope:
             q_low = (query or "").strip().lower()
             seen_keys: set[str] = set()
 
-            for stmt in all_stmts():
+            for stmt in reversed(list(all_stmts())):
                 if getattr(stmt, "namespace", None) != self.world_ns:
                     continue
                 props = getattr(stmt, "properties", None) or {}
@@ -512,11 +591,14 @@ class CampaignMemoryHub:
         *,
         data_root: Path | str | None = None,
         qdrant_url: str | None = None,
+        qdrant_store: Any = None,
         collection_name: str | None = None,
         vector_size: int = DEFAULT_VECTOR_SIZE,
         use_memory_only: bool = False,
         actor: str = REGISTRATION_ACTOR,
     ) -> None:
+        from core.database import resolve_data_dir
+
         self.campaign_id = _slug(campaign_id)
         self.actor = actor
         self.collection_name = assert_safe_collection_name(
@@ -524,18 +606,19 @@ class CampaignMemoryHub:
         )
         self.vector_size = vector_size
 
-        base_root = Path(data_root) if data_root is not None else Path(os.getenv("DND_DATA_DIR", "data"))
+        base_root = resolve_data_dir(data_root)
         self.campaign_dir = base_root / "campaigns" / self.campaign_id
         self.kgk_db_path = self.campaign_dir / "kgk.db"
         self.graph_path = self.campaign_dir / "graph.json"
         self.runtime_db_path = self.campaign_dir / "runtime.db"
 
-        self._qdrant_store = None
+        self._qdrant_store = qdrant_store
         if not use_memory_only:
             self.campaign_dir.mkdir(parents=True, exist_ok=True)
-            resolved_qdrant_url = qdrant_url if qdrant_url is not None else os.getenv("QDRANT_URL", "")
-            if resolved_qdrant_url:
-                self._qdrant_store = self._connect_qdrant(resolved_qdrant_url)
+            if self._qdrant_store is None:
+                resolved_qdrant_url = qdrant_url if qdrant_url is not None else os.getenv("QDRANT_URL", "")
+                if resolved_qdrant_url:
+                    self._qdrant_store = self._connect_qdrant(resolved_qdrant_url)
             self._kernel = self._build_persistent_kernel()
         else:
             self._kernel = KnowledgeGraphKernel()
@@ -692,7 +775,8 @@ class CampaignMemoryHub:
             inserted += 1
 
         if export_namespaces is not None:
-            graph = _project_kernel_to_networkx(self._kernel, export_namespaces)
+            preserve_ns = list(dict.fromkeys(["dnd:hub", "dnd:catalog", *export_namespaces]))
+            graph = _project_kernel_to_networkx(self._kernel, preserve_ns)
             export_networkx_graph(graph, self.graph_path)
         return inserted, skipped
 

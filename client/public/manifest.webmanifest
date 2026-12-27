@@ -1,10 +1,10 @@
 {
-  "name": "AI D&D Sandbox",
-  "short_name": "D&D",
+  "name": "NOESIS",
+  "short_name": "NOESIS",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0a0a0f",
-  "theme_color": "#8b5cf6",
+  "theme_color": "#141619",
   "icons": [
     {
       "src": "/favicon.svg",

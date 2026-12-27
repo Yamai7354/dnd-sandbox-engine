@@ -13,7 +13,13 @@ from .game_persistence import _load as load_state, _upsert as save_state
 
 
 class DynamicClock(BaseModel):
-    """Progress clock (4/6/8 segments) so delays and choices create real consequences."""
+    """Progress clock (4/6/8 segments) so delays and choices create real consequences.
+
+    Lifecycle (DND-016):
+    - ``active``: segments still filling
+    - ``triggered``: just filled; eligible to resolve its consequence exactly once
+    - ``resolved``: consequence already applied and logged; never re-fires
+    """
 
     id: str = Field(default_factory=lambda: f"CLK-{uuid.uuid4().hex[:6].upper()}")
     label: str
@@ -23,14 +29,32 @@ class DynamicClock(BaseModel):
     consequence: str = ""
     hidden: bool = False
     completed: bool = False
+    status: Literal["active", "triggered", "resolved"] = "active"
+    resolved_at_time: int | None = None
+    resolved_event_id: str | None = None
 
     def tick(self, amount: int = 1) -> bool:
-        """Advance the clock; returns True if it just completed this tick."""
-        was_done = self.completed
+        """Advance the clock; returns True ONLY on the transition into ``triggered``."""
+        if self.status == "resolved":
+            return False
+        was_done = self.completed or self.status == "triggered"
         self.filled = max(0, min(self.segments, self.filled + amount))
         if self.filled >= self.segments:
             self.completed = True
-        return self.completed and not was_done
+            if not was_done:
+                self.status = "triggered"
+                return True
+        return False
+
+    def mark_resolved(self, *, world_time: int = 0, event_id: str = "") -> bool:
+        """Transition a completed/triggered clock to ``resolved`` exactly once."""
+        if self.status == "resolved":
+            return False
+        self.completed = True
+        self.status = "resolved"
+        self.resolved_at_time = world_time
+        self.resolved_event_id = event_id or self.resolved_event_id
+        return True
 
 
 _CLOCKS_KEY = "dynamic_clocks"

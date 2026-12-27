@@ -4,7 +4,7 @@ Canonical schema for the hub-and-spoke knowledge graph implemented in
 [`src/core/memory/contracts.py`](../src/core/memory/contracts.py) and seeded by
 [`scripts/seed_kg.py`](../scripts/seed_kg.py).
 
-## Topology
+## Topology (logical contract, not all runtime links)
 
 Shared reference data (`dnd:catalog`) stays separate from mutable world and
 campaign state (`dnd:world:*`, `dnd:campaign:*`), so spawning a monster or
@@ -72,6 +72,8 @@ flowchart LR
 
 ## Namespaces
 
+The topology above describes the catalog and world schema. Catalog reference links and private NPC scopes do not imply a running equipment, combat, or NPC simulation. The catalog is seeded per campaign KG database, not a separate global database.
+
 Every namespace must start with `dnd:` (enforced by `is_allowed_namespace`).
 Qdrant collections must start with `dnd_` (default `dnd_kgk_768`), never
 `kgk_*` or `ape*`.
@@ -130,3 +132,34 @@ Because these datasets are **setting-agnostic**, they do not force Forgotten
 Realms or any pre-baked lore. The [`Story Director`](story-director.md) creates
 the world, factions, NPCs, secrets, and quests tailored to each campaign while
 pulling real mechanics from `dnd:catalog`.
+
+## Runtime Projection and Viewer
+
+```mermaid
+flowchart LR
+    Seed["seed_kg.py"] --> Contracts["KGNodeContract / KGEdgeContract"]
+    World["World generator / Director"] --> Contracts
+    Contracts --> Hub["CampaignMemoryHub"]
+    Player["Admitted episode"] --> Hub
+    Hub --> DB[("kgk.db")]
+    DB --> Export["NetworkX graph.json"]
+    Export --> Stats["GET /api/v2/kg/stats"]
+    Export --> Viewer["GET /api/v2/kg/view"]
+    Hub -.-> Vector[("Qdrant semantic index")]
+```
+
+The default overview is a synthetic connected hub-and-spoke summary with
+counts from graph.json (its world label is currently hardcoded to default).
+Other filters show selected projected nodes/edges: world, catalog, monsters,
+equipment, magic, episodes, all. The viewer uses capped connected selection,
+inline PyVis resources, and tooltips. It is a developer inspection view,
+not a player discovery map; properties can include secrets.
+
+Episode writes preserve hub and catalog during projection. In contrast,
+world contract ingestion with explicit export namespaces can regenerate only
+the configured world/campaign view. A generated world_id that differs from
+the active scope may not appear. The graph projection can therefore be
+incomplete; inspect the scoped KG data rather than treating the viewer as
+the authoritative state. Runtime faction changes are not automatically
+re-ingested and NPC private scopes are available but not actively used by
+the DM turn route.

@@ -1,57 +1,70 @@
-# Story Director — Living-World Planning Layer
+# Story Director - Turn-Driven Living World
 
-Implementation: [`src/core/story_director.py`](../src/core/story_director.py)
-Wired into: [`src/api/v2_routes.py`](../src/api/v2_routes.py),
-[`src/core/dm_context_pipeline.py`](../src/core/dm_context_pipeline.py),
-[`src/core/dm_pipeline_v2.py`](../src/core/dm_pipeline_v2.py)
+Implementation: `src/core/story_director.py`, `src/api/v2_routes.py`,
+`src/core/dm_pipeline_v2.py` and `src/core/memory/hub.py`.
 
-## Why It Exists
+## Genesis and evolution
 
-Instead of shipping a massive pre-built world map with hundreds of towns a
-party never visits, the Story Director builds a **tight, active world right
-around the player** at campaign start and keeps plotting off-screen so the DM
-feels proactive rather than purely reactive.
+```mermaid
+flowchart TD
+    Start["Start Story or Generate World"] --> Blueprint["Helper generates<br/>locations, factions, NPCs, quests, clocks"]
+    Blueprint --> Notes[("DirectorNotes in runtime DB")]
+    Blueprint --> Graph[("World contracts in KGK")]
+    Blueprint --> Clocks[("DynamicClock records")]
+    Notes --> Context["Private context for DM"]
+    Graph --> Context
+    Clocks --> Context
+    Context --> Narrate["Player turn / narration"]
+    Narrate --> Decide["Local Decision evaluates<br/>location, faction reaction, clock progress"]
+    Decide --> Notes
+    Decide --> Clocks
+    Narrate --> Replan{"Quiet, stalling, shifted,<br/>travel/combat or periodic?"}
+    Replan -->|Yes| Reflect["Recall earlier admitted episodes<br/>compact and update plan"]
+    Reflect --> Notes
+    Replan -->|No| Next["Next player turn"]
+    Reflect --> Next
+    Next --> Context
+```
 
-## Flow
+- `POST /dm/start`: resets character HP/death, generates a blueprint when
+  notes are missing or a nonblank world idea is supplied, appends starter
+  clocks, sets location and ingests world contracts. Opening narration is
+  saved in chat and recorded using the legacy `record_turn` path.
+- `POST /world/generate`: builds a full custom ruleset, notes, starter clocks,
+  lore and equipment/threat contracts. This differs from the lightweight
+  blueprint. It does not recreate the app's existing campaign scope.
+- `DirectorNotes` holds premise, arc, locations (including connections),
+  factions (goals, secrets, standing), NPCs (location, motives, faction),
+  quests (kind, hook, stakes, status), active threads, foreshadowing, beats,
+  twists, chapter digests and turn counters.
+- During play, KG locality recall adds scene-specific entities to a scratchpad;
+  if no local graph context exists, the route falls back to the notebook.
+  Chapters can be reranked to four before prompt assembly.
+- On every completed narration, local Decision evaluates non-completed
+  clocks in parallel; up to two advance one segment. Completion records an
+  event; completed clocks are injected as mandatory consequences on later
+  turns. There is not yet a separate consumed/resolved flag.
+- Location movement is detected only among known notebook locations.
+  Mentioned factions can gain or lose standing (bounded -10 to +10) after
+  local reaction classification. The updated standing is saved in notes;
+  world graph properties are not automatically synchronized by that branch.
+- Replan when stalling, quiet, story-shifted, travel/combat or three turns
+  since last plan. Reflect on earlier durable episodes, compact eligible
+  history, and update threads, foreshadowing, beats and twists. The helper
+  returns up to two suggested clock IDs, but the current route discards those
+  IDs; the Decision path is the actual ticking mechanism.
+- Admission happens after planning, so the latest turn is provided directly
+  as text rather than via its newly stored episode.
 
-1. **Session Zero Genesis Pass (`POST /api/v2/dm/start`)**
-   - Calls `generate_world_blueprint()` once via `HELPER_MODEL` to produce:
-     - 1 starting hub + 2–3 nearby locations
-     - 2–3 competing factions with goals, secrets, and consequences if ignored
-     - 3–4 NPCs with roles, motives, faction ties, and secrets
-     - 1 main `story` quest + 1–2 `side`/`faction` hooks
-     - 2 hidden off-screen `DynamicClock`s
-   - Saves `DirectorNotes` to SQLite (`dm_director_notes`), saves starter
-     clocks, updates `player_location`, and projects factions/NPCs/quests/locations
-     into `dnd:world:<id>` via `memory_hub.ingest_contract_edges()`.
-   - Narrates the *in medias res* opening scene grounded in those private notes.
+## Boundaries
 
-2. **Private Context Injection (every turn)**
-   - `_DirectorNotesProvider` in `dm_context_pipeline.py` injects the formatted
-     notebook at priority `15` (between `campaign_state` and `recalled_memory`).
-   - Marked explicitly as private DM notes: never dump secrets verbatim;
-     foreshadow and reveal through play.
+This is **turn-driven**, not wall-clock autonomous. NPCs have generated
+descriptors and can receive distinct speaking-vibe prompts, but no per-NPC
+goal execution loop is wired. Quest status and NPC locations are not
+systematically transitioned after every turn. A planned consequence is
+currently narration steering, not a validated general world-state mutation.
+The notebook is prompt-private, not inherently player-safe: debug endpoints
+may expose it or graph secrets. See [sandbox readiness](sandbox-readiness.md).
 
-3. **Off-Screen Director Pass (gated)**
-   - `should_replan_director()` triggers every **3 turns** *or* immediately on
-     `travel` / `combat` intents (avoiding extra LLM calls on casual chatter).
-   - First runs `compact_old_episodes()` to roll older promoted episodes into
-     bounded `chapter_summaries` / `campaign_arc_recap` without deleting raw
-     history in `kgk.db`.
-   - Passes `campaign_scope.recall_episodes_for_reflection()` (deduplicated
-     `visited_locations` + grouped `CONTENT` / `EXPERIENCE` / current
-     `PERSPECTIVE`) so the Director reflects on what it already tried and avoids
-     repeating beats.
-   - `advance_director_plan()` updates `active_threads`, `foreshadowing`,
-     `next_beats`, and `secret_twists`, and returns up to 2 clock IDs to tick.
-   - Completed clocks emit `clock_triggered` mechanic events so the DM and UI
-     acknowledge the consequence.
-
-## API Endpoints
-
-- `POST /api/v2/dm/start` — runs Genesis Pass (when notes are absent or
-  `world_idea` is provided) and opens the story.
-- `POST /api/v2/dm/turn/stream` — injects private notes, streams narration,
-  and runs the gated replan pass after completing the reply.
-- `GET /api/v2/dm/director` — returns the current `DirectorNotes` JSON for
-  inspection/debugging.
+Debug endpoints: `GET /api/v2/dm/director`, `/kg/stats`, `/kg/view`,
+and `/diagnostics`.

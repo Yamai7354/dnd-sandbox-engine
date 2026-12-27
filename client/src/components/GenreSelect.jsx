@@ -57,7 +57,7 @@ const GENRES = [
   },
 ];
 
-export default function GenreSelect({ onSelect }) {
+export default function GenreSelect({ onSelect, onCreate }) {
   const [selected, setSelected] = useState(null);
 
   const handleBegin = () => {
@@ -69,10 +69,9 @@ export default function GenreSelect({ onSelect }) {
   return (
     <div className="genre-overlay">
       <div className="genre-header">
-        <p className="genre-eyebrow">Before the first torch is lit</p>
         <h2 className="genre-title">What kind of world is this?</h2>
         <p className="genre-subtitle">
-          Choose the shape of your campaign. The world will answer accordingly.
+          Choose an adventure style or create your own world.
         </p>
       </div>
 
@@ -84,7 +83,6 @@ export default function GenreSelect({ onSelect }) {
             style={{ '--gc': g.color, '--gg': g.glow }}
             onClick={() => setSelected(g)}
           >
-            <span className="genre-symbol">{g.symbol}</span>
             <span className="genre-name">{g.name}</span>
             <span className="genre-tagline">{g.tagline}</span>
             <span className="genre-flavor">{g.flavor}</span>
@@ -98,8 +96,9 @@ export default function GenreSelect({ onSelect }) {
           onClick={handleBegin}
           disabled={!selected}
         >
-          {selected ? `Enter ${selected.name}` : 'Choose a world above'}
+          {selected ? `Enter ${selected.name}` : 'Choose an adventure'}
         </button>
+        {onCreate && <button type="button" className="quiet-button" onClick={onCreate}>Create a custom world</button>}
       </div>
     </div>
   );

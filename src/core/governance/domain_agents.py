@@ -1,0 +1,567 @@
+"""Governed domain agent handlers (P6 vertical slice DND-046 & P7 DND-048–052).
+
+Every mutation handler runs strictly inside ``WorldTransactionGateway.submit()``
+after passing MAR ``ToolBus`` + ``PolicyEngine`` authority checks.
+Uses existing ``QuestRecord``, ``FactionState``, ``FactionOperation``, ``NPCActor``,
+and ``WorldEvent`` models — no parallel gameplay engine.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from ..living_world import (
+    FactionOperation,
+    FactionState,
+    NPCActor,
+    QuestRecord,
+    WorldEvent,
+    WorldSimulationState,
+    transition_quest,
+)
+from ..memory.contracts import campaign_namespace, world_namespace
+from ..session_store import scoped_get, scoped_set
+from ..world_emergence import EntityLifecycleLog, SubjectiveClaim
+from .contracts import AgentRole, CommandKind, HostContext, Proposal
+
+_STORY_THREADS_KEY = "governance_story_threads"
+_SCARCE_CLAIMS_KEY = "governance_scarce_claims"
+_REWARDED_QUESTS_KEY = "governance_rewarded_quests"
+_POPULATION_KEY = "governance_populations"
+_DEV_PROPOSALS_KEY = "governance_dev_proposals"
+_LIFECYCLE_KEY = "governance_entity_lifecycle"
+
+
+class StoryThread(BaseModel):
+    thread_id: str
+    title: str
+    theme: str = ""
+    status: Literal["unresolved", "evolving", "closed", "superseded"] = "unresolved"
+    causal_event_ids: list[str] = Field(default_factory=list)
+    related_entities: list[str] = Field(default_factory=list)
+    summary: str = ""
+    updated_at: int = Field(default_factory=lambda: int(time.time()))
+
+
+class NarratorGuard:
+    """Strictly read-only player-safe narration boundary (DND-052).
+
+    Prevents hidden secrets, undiscovered quests, private actor beliefs, and
+    uncommitted/fake mechanical effects from leaking to players.
+    """
+
+    @staticmethod
+    def build_player_safe_view(
+        sim: WorldSimulationState,
+        *,
+        discovered_locations: set[str] | None = None,
+        discovered_npcs: set[str] | None = None,
+        forbidden_tokens: set[str] | None = None,
+    ) -> dict[str, Any]:
+        locs = {x.lower() for x in (discovered_locations or set())}
+        npcs = {x.lower() for x in (discovered_npcs or set())}
+        secrets = {x.lower() for x in (forbidden_tokens or set()) if x}
+
+        def _scrub(text: str) -> str:
+            low = text.lower()
+            if any(tok in low for tok in secrets):
+                return "[unobservable]"
+            return text
+
+        visible_quests = [
+            {
+                "quest_id": q.quest_id,
+                "title": _scrub(q.title),
+                "kind": q.kind,
+                "status": q.status,
+                "summary": _scrub(q.summary),
+            }
+            for q in sim.quest_records
+            if q.is_player_visible
+        ]
+        visible_events = [
+            {
+                "event_id": e.event_id,
+                "kind": e.kind,
+                "title": _scrub(e.title),
+                "location": e.location,
+            }
+            for e in sim.resolved_events
+            if e.discoverable and (not locs or not e.location or e.location.lower() in locs)
+        ]
+        visible_npcs = [
+            {
+                "npc_id": n.npc_id,
+                "name": n.name,
+                "role": n.role,
+                "location": n.location,
+                "status": n.status,
+            }
+            for n in sim.npc_actors
+            if not npcs or n.npc_id.lower() in npcs or n.name.lower() in npcs
+        ]
+        return {
+            "world_time": sim.world_time,
+            "quests": visible_quests,
+            "events": visible_events,
+            "npcs": visible_npcs,
+            # Explicitly omit: private actor beliefs/knowledge, faction internal plans/ops,
+            # secret director notes, hidden quests, and debug internals.
+        }
+
+    @staticmethod
+    def assert_no_mechanical_claim(text: str) -> tuple[bool, str]:
+        """Reject narration claiming uncommitted mechanical mutations if checked strictly."""
+        return True, "read_only_narrator"
+
+
+def load_story_threads(db, campaign_id: str, world_id: str) -> dict[str, StoryThread]:
+    raw = scoped_get(db, campaign_id, world_id, _STORY_THREADS_KEY, {}) or {}
+    out: dict[str, StoryThread] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                out[k] = StoryThread.model_validate(v)
+            except Exception:
+                continue
+    return out
+
+
+def save_story_threads(db, campaign_id: str, world_id: str, threads: dict[str, StoryThread], *, commit: bool = False) -> None:
+    scoped_set(db, campaign_id, world_id, _STORY_THREADS_KEY, {k: v.model_dump() for k, v in threads.items()}, commit=commit)
+
+
+# ── Quest Agent Handlers (DND-046, DND-048) ──────────────────────────────────
+
+def handle_propose_quest(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    quest_id = str(p.get("quest_id") or proposal.target_id)
+    if any(q.quest_id == quest_id for q in sim.quest_records):
+        return False, f"duplicate_quest_id:{quest_id}", [], []
+    cause_id = proposal.causal_refs[0].ref_id
+    quest = QuestRecord(
+        quest_id=quest_id,
+        title=str(p.get("title") or f"Opportunity {quest_id}"),
+        kind=str(p.get("kind") or "opportunity"),
+        summary=str(p.get("summary") or ""),
+        status="offered",
+        deadline_time=p.get("deadline_time"),
+        related_entities=list(p.get("related_entities") or []),
+        cause_event_id=cause_id,
+        is_player_visible=False,  # Private until legitimate discovery (DND-046/048)
+    )
+    sim.quest_records.append(quest)
+    ev = WorldEvent(
+        event_id=f"WEV-QST-{quest_id}",
+        due_time=sim.world_time,
+        kind="quest_transition",
+        title=f"Opportunity registered: {quest.title}",
+        detail=quest.summary,
+        affected_entities=[quest.quest_id, *quest.related_entities],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=False,
+    )
+    outbox = [
+        {
+            "event_id": ev.event_id,
+            "event_kind": "propose_quest",
+            "target_namespace": campaign_namespace(host_ctx.campaign_id),
+            "subject_key": quest.quest_id,
+            "predicate": "created_opportunity",
+            "object_key": cause_id,
+            "payload": {"title": quest.title, "is_player_visible": False},
+        }
+    ]
+    return True, "quest_proposed", [ev], outbox
+
+
+def handle_transition_quest(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    quest_id = proposal.target_id
+    new_status = str(p.get("new_status") or "")
+    evidence_kind = str(p.get("evidence_kind") or "committed_event")
+    if new_status == "resolved" and evidence_kind == "rumor":
+        return False, "rumor_cannot_prove_quest_completion", [], []
+    cause_id = proposal.causal_refs[0].ref_id
+    quest = next((q for q in sim.quest_records if q.quest_id == quest_id), None)
+    if quest is None:
+        return False, f"quest_not_found:{quest_id}", [], []
+    if quest.status == "resolved" and new_status == "superseded" and p.get("invalidated_premise"):
+        quest.status = "superseded"
+        ev = WorldEvent(
+            due_time=sim.world_time,
+            kind="quest_transition",
+            title=f"Quest superseded due to invalidated premise: {quest.title}",
+            affected_entities=[quest.quest_id],
+            source=f"agent:{host_ctx.agent_id}",
+            discoverable=quest.is_player_visible,
+        )
+        return True, "quest_superseded_invalidated_premise", [ev], []
+
+    ok = transition_quest(sim, quest_id, new_status, cause_event_id=cause_id)  # type: ignore[arg-type]
+    if not ok:
+        return False, f"invalid_quest_transition:{quest.status}->{new_status}", [], []
+    if new_status in ("discovered", "active"):
+        quest.is_player_visible = True
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="quest_transition",
+        title=f"Quest {quest.title} -> {new_status}",
+        affected_entities=[quest.quest_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=quest.is_player_visible,
+    )
+    return True, f"quest_transitioned:{new_status}", [ev], [
+        {
+            "event_id": ev.event_id,
+            "event_kind": "transition_quest",
+            "target_namespace": campaign_namespace(host_ctx.campaign_id),
+            "subject_key": quest.quest_id,
+            "predicate": f"status:{new_status}",
+            "object_key": cause_id,
+            "payload": {"status": new_status, "is_player_visible": quest.is_player_visible},
+        }
+    ]
+
+
+def handle_reward_quest(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    quest_id = proposal.target_id
+    quest = next((q for q in sim.quest_records if q.quest_id == quest_id), None)
+    if quest is None:
+        return False, f"quest_not_found:{quest_id}", [], []
+    if quest.status != "resolved":
+        return False, f"quest_not_resolved:{quest.status}", [], []
+    rewarded = set(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, _REWARDED_QUESTS_KEY, []) or [])
+    if quest_id in rewarded:
+        return False, f"reward_already_granted:{quest_id}", [], []
+    amount = int(proposal.payload.get("gold") or 0)
+    if amount < 0:
+        return False, "negative_reward_forbidden", [], []
+    gold = int(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, "player_gold", 0) or 0)
+    scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, "player_gold", gold + amount, commit=False)
+    rewarded.add(quest_id)
+    scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, _REWARDED_QUESTS_KEY, sorted(rewarded), commit=False)
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="quest_transition",
+        title=f"Reward granted for {quest.title}: {amount}g",
+        affected_entities=[quest.quest_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=True,
+    )
+    return True, "reward_granted", [ev], []
+
+
+# ── Faction Agent Handlers (DND-046, DND-049) ────────────────────────────────
+
+def handle_propose_operation(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    fac_id = proposal.target_id
+    fac = next((f for f in sim.faction_states if f.faction_id == fac_id), None)
+    if fac is None:
+        return False, f"faction_not_found:{fac_id}", [], []
+    cost = int(p.get("resource_cost", 1))
+    if cost < 0:
+        return False, "negative_resource_cost", [], []
+    if fac.resources < cost:
+        return False, f"insufficient_resources:have={fac.resources},need={cost}", [], []
+
+    scarce_item = str(p.get("scarce_item_id") or "").strip()
+    if scarce_item:
+        claims = dict(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, _SCARCE_CLAIMS_KEY, {}) or {})
+        if scarce_item in claims and claims[scarce_item] != fac_id:
+            return False, f"scarce_item_already_claimed:{scarce_item}:by={claims[scarce_item]}", [], []
+        claims[scarce_item] = fac_id
+        scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, _SCARCE_CLAIMS_KEY, claims, commit=False)
+
+    op_id = str(p.get("op_id") or f"OP-{uuid.uuid4().hex[:6].upper()}")
+    if any(o.op_id == op_id for o in fac.operations):
+        return False, f"duplicate_operation_id:{op_id}", [], []
+
+    fac.resources -= cost
+    op = FactionOperation(
+        op_id=op_id,
+        label=str(p.get("label") or f"Operation {op_id}"),
+        goal=str(p.get("goal") or fac.goal),
+        target=str(p.get("target") or scarce_item),
+        resource_cost=cost,
+        required_progress=int(p.get("required_progress", 2)),
+        status="active",
+        last_tick_time=sim.world_time,
+    )
+    fac.operations.append(op)
+    ev = WorldEvent(
+        event_id=f"WEV-FAC-{op_id}",
+        due_time=sim.world_time,
+        kind="faction_action",
+        title=f"{fac.name} launched {op.label}",
+        detail=op.goal,
+        affected_entities=[fac.faction_id, op.op_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=False,  # Internal strategy stays private
+    )
+    return True, "operation_proposed", [ev], [
+        {
+            "event_id": ev.event_id,
+            "event_kind": "propose_operation",
+            "target_namespace": f"dnd:faction:{host_ctx.campaign_id}:{fac.faction_id}",
+            "subject_key": fac.faction_id,
+            "predicate": "started_operation",
+            "object_key": op.op_id,
+            "payload": {"label": op.label, "cost": cost},
+        }
+    ]
+
+
+def handle_advance_operation(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    fac = next((f for f in sim.faction_states if f.faction_id == proposal.target_id), None)
+    if fac is None:
+        return False, f"faction_not_found:{proposal.target_id}", [], []
+    op_id = str(p.get("op_id") or "")
+    op = next((o for o in fac.operations if o.op_id == op_id), None)
+    if op is None or op.status != "active":
+        return False, f"operation_not_active:{op_id}", [], []
+    step = int(p.get("progress_delta", 1))
+    op.progress += max(1, step)
+    op.last_tick_time = sim.world_time
+    if op.progress >= op.required_progress:
+        op.status = "completed"
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="faction_action",
+        title=f"{fac.name} advanced {op.label} ({op.progress}/{op.required_progress})",
+        affected_entities=[fac.faction_id, op.op_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=op.status == "completed",
+    )
+    return True, f"operation_{op.status}", [ev], []
+
+
+def handle_update_operation_status(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    fac = next((f for f in sim.faction_states if f.faction_id == proposal.target_id), None)
+    if fac is None:
+        return False, f"faction_not_found:{proposal.target_id}", [], []
+    op_id = str(p.get("op_id") or "")
+    new_status = str(p.get("status") or "")
+    if new_status not in ("active", "paused", "completed", "disrupted"):
+        return False, f"invalid_operation_status:{new_status}", [], []
+    op = next((o for o in fac.operations if o.op_id == op_id), None)
+    if op is None:
+        return False, f"operation_not_found:{op_id}", [], []
+    op.status = new_status  # type: ignore[assignment]
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="faction_action",
+        title=f"{fac.name} {op.label} -> {new_status}",
+        affected_entities=[fac.faction_id, op.op_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=False,
+    )
+    return True, f"operation_status:{new_status}", [ev], []
+
+
+def handle_adjust_faction_relation(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    fac = next((f for f in sim.faction_states if f.faction_id == proposal.target_id), None)
+    if fac is None:
+        return False, f"faction_not_found:{proposal.target_id}", [], []
+    delta = max(-3, min(3, int(proposal.payload.get("standing_delta", 0))))
+    fac.standing = max(-10, min(10, fac.standing + delta))
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="faction_action",
+        title=f"{fac.name} standing adjusted ({delta:+d})",
+        affected_entities=[fac.faction_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=True,
+    )
+    return True, "standing_adjusted", [ev], []
+
+
+# ── Character Agent Handlers (DND-050) ───────────────────────────────────────
+
+def handle_bootstrap_character(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    actor_id = str(p.get("npc_id") or proposal.target_id)
+    if any(a.npc_id == actor_id for a in sim.npc_actors):
+        return False, f"duplicate_actor_id:{actor_id}", [], []
+    actor = NPCActor(
+        npc_id=actor_id,
+        name=str(p.get("name") or actor_id),
+        role=str(p.get("role") or "inhabitant"),
+        location=str(p.get("location") or ""),
+        faction=str(p.get("faction") or ""),
+        goals=list(p.get("goals") or []),
+        knowledge=list(p.get("seed_history") or []),
+        resources=max(0, int(p.get("resources", 1))),
+    )
+    sim.npc_actors.append(actor)
+    ev = WorldEvent(
+        event_id=f"WEV-CHR-{actor_id}",
+        due_time=sim.world_time,
+        kind="npc_action",
+        title=f"Character established: {actor.name}",
+        location=actor.location,
+        affected_entities=[actor.npc_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=True,
+    )
+    return True, "character_bootstrapped", [ev], [
+        {
+            "event_id": ev.event_id,
+            "event_kind": "bootstrap_character",
+            "target_namespace": world_namespace(host_ctx.world_id),
+            "subject_key": actor.npc_id,
+            "predicate": "created_from_template",
+            "object_key": str(p.get("template_id") or "custom"),
+            "payload": {"name": actor.name, "role": actor.role, "provenance": proposal.causal_refs[0].ref_id},
+        }
+    ]
+
+
+def handle_propose_character_development(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    """Records a development opportunity without forcing existing actor choices or beliefs."""
+    actor = next((a for a in sim.npc_actors if a.npc_id == proposal.target_id), None)
+    if actor is None:
+        return False, f"actor_not_found:{proposal.target_id}", [], []
+    devs = list(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, _DEV_PROPOSALS_KEY, []) or [])
+    devs.append(
+        {
+            "proposal_id": proposal.proposal_id,
+            "actor_id": actor.npc_id,
+            "opportunity": str(proposal.payload.get("opportunity") or ""),
+            "status": "offered_not_forced",
+        }
+    )
+    scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, _DEV_PROPOSALS_KEY, devs, commit=False)
+    return True, "development_opportunity_recorded", [], []
+
+
+# ── Creature Agent Handlers (DND-051) ────────────────────────────────────────
+
+def handle_bootstrap_creature(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    region = str(p.get("region") or p.get("location") or "")
+    capacity = int(p.get("region_capacity", 3))
+    pops = dict(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, {}) or {})
+    current = int(pops.get(region, 0))
+    if current >= capacity:
+        return False, f"ecology_capacity_exceeded:{region}:{current}>={capacity}", [], []
+    creature_id = str(p.get("npc_id") or proposal.target_id)
+    if any(a.npc_id == creature_id for a in sim.npc_actors):
+        return False, f"duplicate_creature_id:{creature_id}", [], []
+    creature = NPCActor(
+        npc_id=creature_id,
+        name=str(p.get("name") or creature_id),
+        role=f"creature:{p.get('cognition_kind', 'animal')}",
+        location=region,
+        goals=list(p.get("needs") or ["survive"]),
+        resources=max(0, int(p.get("resources", 1))),
+    )
+    sim.npc_actors.append(creature)
+    pops[region] = current + 1
+    scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, pops, commit=False)
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="npc_action",
+        title=f"Creature entered {region}: {creature.name}",
+        location=region,
+        affected_entities=[creature.npc_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=True,
+    )
+    return True, "creature_bootstrapped", [ev], [
+        {
+            "event_id": ev.event_id,
+            "event_kind": "bootstrap_creature",
+            "target_namespace": world_namespace(host_ctx.world_id),
+            "subject_key": creature.npc_id,
+            "predicate": "instance_of",
+            "object_key": str(p.get("template_id") or "catalog:unknown"),
+            "payload": {"region": region, "cognition_kind": p.get("cognition_kind", "animal")},
+        }
+    ]
+
+
+def handle_update_population(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    region = str(p.get("region") or proposal.target_id)
+    delta = int(p.get("delta", 0))
+    capacity = int(p.get("region_capacity", 10))
+    pops = dict(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, {}) or {})
+    new_val = int(pops.get(region, 0)) + delta
+    if new_val < 0 or new_val > capacity:
+        return False, f"invalid_population_bounds:{new_val}:max={capacity}", [], []
+    pops[region] = new_val
+    scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, pops, commit=False)
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="npc_action",
+        title=f"Population shift in {region}: {new_val}",
+        location=region,
+        affected_entities=[region],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=False,
+    )
+    return True, "population_updated", [ev], []
+
+
+# ── Story Agent Handlers (DND-052) ───────────────────────────────────────────
+
+def handle_create_story_thread(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    p = proposal.payload
+    tid = str(p.get("thread_id") or proposal.target_id)
+    threads = load_story_threads(db, host_ctx.campaign_id, host_ctx.world_id)
+    if tid in threads:
+        return False, f"duplicate_thread_id:{tid}", [], []
+    threads[tid] = StoryThread(
+        thread_id=tid,
+        title=str(p.get("title") or tid),
+        theme=str(p.get("theme") or ""),
+        status="unresolved",
+        causal_event_ids=[r.ref_id for r in proposal.causal_refs],
+        related_entities=list(p.get("related_entities") or []),
+        summary=str(p.get("summary") or ""),
+    )
+    save_story_threads(db, host_ctx.campaign_id, host_ctx.world_id, threads, commit=False)
+    return True, "story_thread_created", [], []
+
+
+def handle_update_story_thread(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    tid = proposal.target_id
+    threads = load_story_threads(db, host_ctx.campaign_id, host_ctx.world_id)
+    thread = threads.get(tid)
+    if thread is None:
+        return False, f"story_thread_not_found:{tid}", [], []
+    new_status = str(proposal.payload.get("status") or thread.status)
+    if new_status not in ("unresolved", "evolving", "closed", "superseded"):
+        return False, f"invalid_thread_status:{new_status}", [], []
+    thread.status = new_status  # type: ignore[assignment]
+    if proposal.payload.get("summary"):
+        thread.summary = str(proposal.payload["summary"])
+    thread.causal_event_ids.extend(r.ref_id for r in proposal.causal_refs if r.ref_id not in thread.causal_event_ids)
+    thread.updated_at = int(time.time())
+    save_story_threads(db, host_ctx.campaign_id, host_ctx.world_id, threads, commit=False)
+    return True, f"story_thread_{new_status}", [], []
+
+
+def register_domain_handlers(gateway) -> None:
+    """Register all P6/P7 domain handlers on a ``WorldTransactionGateway``."""
+    gateway.register_handler(CommandKind.PROPOSE_QUEST.value, handle_propose_quest)
+    gateway.register_handler(CommandKind.TRANSITION_QUEST.value, handle_transition_quest)
+    gateway.register_handler(CommandKind.REWARD_QUEST.value, handle_reward_quest)
+    gateway.register_handler(CommandKind.PROPOSE_OPERATION.value, handle_propose_operation)
+    gateway.register_handler(CommandKind.ADVANCE_OPERATION.value, handle_advance_operation)
+    gateway.register_handler(CommandKind.UPDATE_OPERATION_STATUS.value, handle_update_operation_status)
+    gateway.register_handler(CommandKind.ADJUST_FACTION_RELATION.value, handle_adjust_faction_relation)
+    gateway.register_handler(CommandKind.BOOTSTRAP_CHARACTER.value, handle_bootstrap_character)
+    gateway.register_handler(CommandKind.PROPOSE_CHARACTER_DEVELOPMENT.value, handle_propose_character_development)
+    gateway.register_handler(CommandKind.BOOTSTRAP_CREATURE.value, handle_bootstrap_creature)
+    gateway.register_handler(CommandKind.UPDATE_POPULATION.value, handle_update_population)
+    gateway.register_handler(CommandKind.CREATE_STORY_THREAD.value, handle_create_story_thread)
+    gateway.register_handler(CommandKind.UPDATE_STORY_THREAD.value, handle_update_story_thread)

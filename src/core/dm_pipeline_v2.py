@@ -426,7 +426,10 @@ class DMPipelineV2:
     def build_system_prompt(self, ruleset: RuleSet) -> str:
         return (
             "You are the Game Master for a tabletop RPG. Stay in character, keep it natural, "
-            "and let the player's choices and the game state drive what happens.\n\n"
+            "and let the player's choices and the game state drive what happens.\n"
+            "Keep each beat concise: usually 2–4 short sentences (about 35–65 words), with brief paragraphs. "
+            "Answer simple dialogue or questions in 1–2 sentences. Lead with the concrete outcome, preserve meaningful details, "
+            "avoid recapping the scene or repeating choices, and stop at a natural moment for the player to act.\n\n"
             "You may optionally start with a single `[cue: tense|warm|eerie|urgent|hushed|combat]` tag for voice.\n\n"
             + format_rules_for_prompt(ruleset)
         )
@@ -508,7 +511,7 @@ class DMPipelineV2:
         )
         import os
 
-        story_max_tokens = int(os.getenv("DND_STORY_MAX_TOKENS", "260") or 260)
+        story_max_tokens = int(os.getenv("DND_STORY_MAX_TOKENS", "200") or 200)
         async for token in self.llm.generate_text_stream(
             user_prompt,
             task_type="story",

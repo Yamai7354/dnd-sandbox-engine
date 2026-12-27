@@ -8,3 +8,4 @@ sqlalchemy
 pydantic
 httpx
 neo4j
+pillow>=11,<13

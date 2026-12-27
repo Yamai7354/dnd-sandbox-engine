@@ -1,0 +1,47 @@
+.nearby-world{border-top:1px solid #403c34;padding-top:16px;color:#dcd4c3;display:grid;gap:13px}
+.nearby-heading{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.nearby-toggle{display:flex;align-items:center;gap:8px;border:none;background:none;color:#d8be8e;cursor:pointer;padding:4px 0;font:400 17px Cinzel,Georgia,serif}
+.nearby-toggle span{font:12px Inter,sans-serif;color:#b6ac98}
+.nearby-vitals{display:flex;gap:12px;font:12px Inter,sans-serif;color:#aead9f}
+.nearby-vitals span{display:flex;gap:5px;align-items:center}
+.nearby-vitals svg{color:#c4ac79}
+.nearby-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:9px}
+.nearby-object{display:flex;flex-direction:column;align-items:flex-start;gap:7px;min-height:103px;text-align:left;padding:12px;background:linear-gradient(150deg,#272a2a,#1c2022);border:1px solid #44443b;border-radius:8px;color:#ded6c6;cursor:pointer}
+.nearby-object:hover:not(:disabled),.nearby-object.selected{border-color:#c8ad77;background:#322e25}
+.nearby-object.creature{border-color:#75483d;background:linear-gradient(150deg,#342823,#201f1e)}
+.nearby-object-icon{color:#c6ad7c;display:grid;place-items:center;width:38px;height:38px;border:1px solid #61543c;background:#211e19;border-radius:8px}
+.nearby-object-icon.illustrated{width:100%;height:100px;overflow:hidden}
+.nearby-object-icon img{display:block;width:100%;height:100%;object-fit:cover;object-position:center 35%;border-radius:7px}
+.nearby-object.creature .nearby-object-icon{color:#e2a390;border-color:#805247;background:#34231e}
+.nearby-object-title{font:400 17px Georgia,serif;color:#eee4d2;line-height:1.2}
+.nearby-object-meta,.object-stat{font:12px/1.35 Inter,sans-serif;color:#b5b0a5}
+.nearby-health{width:100%;height:4px;border-radius:2px;background:#4c3b35;overflow:hidden}
+.nearby-health span{display:block;height:100%;background:#d78d78}
+.object-detail{padding:16px;display:grid;gap:12px;background:#20232a;border:1px solid #4c4539;border-radius:8px}
+.object-detail h3{color:#e5d2a9;font:400 21px/1.2 Georgia,serif;margin:0 0 5px}
+.object-detail p{color:#c7c1b5;font:14px/1.6 Inter,sans-serif}
+.object-actions,.nearby-paths{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.object-action,.nearby-paths button{min-height:40px;background:#2c2b25;border:1px solid #625335;border-radius:6px;display:inline-flex;align-items:center;justify-content:space-between;gap:9px;color:#e1c891;padding:8px 12px;font:13px Inter,sans-serif;cursor:pointer}
+.object-action:hover:not(:disabled),.nearby-paths button:hover:not(:disabled){background:#403724;border-color:#c8ad77}
+.object-action.danger{color:#efb09b;background:#392920;border-color:#875646}
+.merchant-list{display:grid;gap:7px}
+.merchant-row{display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid #3b3d3b;padding:10px 0 0}
+.merchant-row strong{font:400 16px Georgia,serif}
+.merchant-row small{display:block;margin-top:4px;color:#a6a296;font-size:11px}
+.nearby-paths>span{color:#a9a49b;font-size:12px;margin-right:3px}
+.nearby-paths button{font-size:12px;color:#bac9c5;border-color:#4a5754;background:#202828}
+.nearby-completed{color:#b3c7a0;display:flex;gap:7px;align-items:center;font-size:13px}
+.hero-profile-card{display:grid;grid-template-columns:88px minmax(0,1fr);gap:14px;align-items:start}
+.hero-portrait{height:119px;display:grid;place-items:center;background:linear-gradient(140deg,#34372e,#191b20);border:1px solid #5b5140;border-radius:7px;color:#bda579;overflow:hidden}
+.hero-portrait img,.gear-art img{width:100%;height:100%;object-fit:cover;display:block}
+.hero-attributes{margin-top:13px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+.hero-attributes div{display:grid;justify-items:center;padding:6px;background:#1c1f21;border:1px solid #44433d;border-radius:4px}
+.hero-attributes small{color:#aa9c81;font-size:10px}.hero-attributes strong{color:#e3c99a;font:18px Georgia,serif}
+.gear-art{display:grid;place-items:center;flex:none;width:43px;height:43px;border-radius:5px;overflow:hidden;border:1px solid #605238;color:#c6ad7c;background:#282720}
+.harbor-map{display:grid;gap:20px;padding:22px 14px;background:radial-gradient(ellipse,#30332d,#1b2022 70%);border:1px solid #514b3d;border-radius:10px;text-align:center;color:#e4d6b9}
+.harbor-map header{display:grid;justify-items:center;gap:10px}.harbor-map h3{font:400 23px Cinzel,Georgia,serif}.harbor-map p{font:13px/1.6 Inter,sans-serif;color:#b4b2a4}
+.harbor-map-top{display:flex;justify-content:center}.harbor-map-node{position:relative;display:grid;justify-items:center;gap:7px;min-width:0;padding:14px 8px;background:#242827;border:1px solid #77684e;border-radius:9px;z-index:1}.harbor-map-top .harbor-map-node{width:60%}
+.harbor-map-node.current{border-color:#d3b878;background:#3a3528;box-shadow:0 0 0 2px #d3b87830}.harbor-map-node strong{font:17px Georgia,serif}.harbor-map-node small{font-size:10px;color:#bbb09a;text-transform:capitalize}.harbor-map-node button{display:flex;gap:5px;align-items:center;justify-content:center;background:#4b4534;border:1px solid #887449;color:#f1dfb1;padding:6px 10px;border-radius:5px;cursor:pointer}
+.harbor-map-neighbors{position:relative;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding-top:15px}.harbor-map-neighbors:before{content:'';position:absolute;left:25%;right:25%;top:0;border-top:1px solid #9b895f}.harbor-map-neighbors:after{content:'';position:absolute;left:50%;top:-21px;height:21px;border-left:1px solid #9b895f}.harbor-map-neighbors .harbor-map-node:before{content:'';position:absolute;top:-16px;left:50%;height:15px;border-left:1px solid #9b895f}
+.harbor-map-description{padding:12px;border-top:1px solid #534b3a;text-align:left}
+@media(max-width:500px){.nearby-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.nearby-object{min-height:100px;padding:10px}.nearby-vitals{gap:7px}.nearby-paths button{flex:1}.nearby-paths>span{width:100%}}

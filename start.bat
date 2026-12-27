@@ -65,6 +65,9 @@ set "CF_URL="
 if not defined CLOUDFLARE_TUNNEL_ENABLED set "CLOUDFLARE_TUNNEL_ENABLED=false"
 if not defined CLOUDFLARE_TUNNEL_SERVICE set "CLOUDFLARE_TUNNEL_SERVICE=http://127.0.0.1:%DND_APP_PORT%"
 if not defined CLOUDFLARE_TUNNEL_CONFIG set "CLOUDFLARE_TUNNEL_CONFIG=%~dp0.cloudflared\dnd-tunnel.yml"
+if not defined TAILSCALE_SERVE_ENABLED set "TAILSCALE_SERVE_ENABLED=false"
+if not defined TAILSCALE_SERVE_PORT set "TAILSCALE_SERVE_PORT=8444"
+set "TS_URL="
 set "CLOUDFLARED="
 if exist "%~dp0cloudflared.exe" (
     set "CLOUDFLARED=%~dp0cloudflared.exe"
@@ -100,12 +103,47 @@ if /i "%CLOUDFLARE_TUNNEL_ENABLED%"=="true" (
     echo [3/4] Cloudflare Tunnel disabled - local only.
 )
 
+if /i "%TAILSCALE_SERVE_ENABLED%"=="true" (
+    set "TS_EXE="
+    where tailscale >nul 2>&1
+    if !ERRORLEVEL! == 0 (
+        set "TS_EXE=tailscale"
+    ) else if exist "C:\Program Files\Tailscale\tailscale.exe" (
+        set "TS_EXE=C:\Program Files\Tailscale\tailscale.exe"
+    )
+    if not defined TS_EXE (
+        echo [3b/4] Tailscale CLI not found - skipping tailnet HTTPS proxy.
+    ) else (
+        echo [3b/4] Enabling Tailscale Serve on HTTPS :%TAILSCALE_SERVE_PORT%...
+        set "TS_DNS="
+        for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "try { $s = (& '!TS_EXE!' status --json | ConvertFrom-Json).Self; if ($s.DNSName) { $s.DNSName.TrimEnd('.') } } catch {}"`) do set "TS_DNS=%%H"
+        if not defined TS_DNS (
+            echo        Tailscale not connected - skipping tailnet HTTPS proxy.
+        ) else (
+            "!TS_EXE!" serve --bg --yes --https=%TAILSCALE_SERVE_PORT% http://127.0.0.1:%DND_APP_PORT% >nul
+            if errorlevel 1 (
+                echo        [WARN] tailscale serve failed for port %TAILSCALE_SERVE_PORT%.
+            ) else (
+                if "%TAILSCALE_SERVE_PORT%"=="443" (
+                    set "TS_URL=https://!TS_DNS!"
+                ) else (
+                    set "TS_URL=https://!TS_DNS!:%TAILSCALE_SERVE_PORT%"
+                )
+                echo        Tailnet: !TS_URL!
+            )
+        )
+    )
+)
+
 REM --- 4. Launch FastAPI v2 server via uv -----------------------------------
 echo.
 echo [4/4] Starting D^&D v2 server...
 echo  -----------------------------------------------------
 echo   Local:       %DND_LOCAL_URL%
 echo   Health:      %DND_LOCAL_URL%/api/health
+if defined TS_URL (
+echo   Tailscale:   !TS_URL!
+)
 if defined CF_URL (
 echo   Public:      !CF_URL!
 )
