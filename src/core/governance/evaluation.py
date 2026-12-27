@@ -1,13 +1,15 @@
 """Offline evaluation and top-down ablation runner (P10: DND-060–061).
 
-Compares five controlled configurations on identical seeded histories:
+Compares controlled configurations on identical seeded histories driven solely by
+committed events -> ``BoundedEventDispatcher`` -> independent agents -> MAR -> Gateway:
 1. ``full`` — full deterministic governed stack
 2. ``deterministic_only`` — explicit zero-LLM baseline
-3. ``no_domain_coordination`` — disables cross-domain event coordination
-4. ``no_subjective_knowledge`` — disables actor-local evidence gating
-5. ``no_adaptive_activation`` — disables pressure-based tiering
+3. ``shadow`` — global shadow mode (logs jobs, zero mutations committed)
+4. ``no_domain_coordination`` — disables Quest/Faction/Story agent dispatch
+5. ``no_subjective_knowledge`` — disables situated perception gating
+6. ``no_adaptive_activation`` — disables pressure-based tiering
 
-Zero live cloud calls. Outputs machine-readable metrics and input hash for reproducibility.
+Zero live cloud calls. Outputs machine-readable metrics and config hash for reproducibility.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ def run_ablation_suite(*, seed: int = 2026) -> dict[str, Any]:
     configs: list[tuple[str, GovernanceSwitches]] = [
         ("full", GovernanceSwitches(mode="deterministic", use_domain_coordination=True, use_subjective_knowledge=True, use_adaptive_activation=True)),
         ("deterministic_only", GovernanceSwitches.deterministic_only()),
+        ("shadow", GovernanceSwitches(mode="shadow")),
         ("no_domain_coordination", GovernanceSwitches.no_domain_coordination()),
         ("no_subjective_knowledge", GovernanceSwitches.no_subjective_knowledge()),
         ("no_adaptive_activation", GovernanceSwitches.no_adaptive_activation()),
@@ -68,11 +71,17 @@ def run_ablation_suite(*, seed: int = 2026) -> dict[str, Any]:
             )
             unauthorized_mutations = 1 if unauth.get("accepted") else 0
             results[name] = {
-                "valid_actions": int(branch_a["quest_accepted"]) + int(branch_a["faction_accepted"]) + int(branch_b["faction_accepted"]),
+                "proposals_committed": branch_a["proposals_committed"] + branch_b["proposals_committed"],
+                "domain_proposals_committed": branch_a["domain_proposals_committed"] + branch_b["domain_proposals_committed"],
+                "actor_proposals_committed": branch_a["actor_proposals_committed"] + branch_b["actor_proposals_committed"],
+                "proposals_rejected": branch_a["proposals_rejected"] + branch_b["proposals_rejected"],
+                "shadow_logged_count": len(branch_a["shadow_logged"]) + len(branch_b["shadow_logged"]),
                 "unauthorized_mutations": unauthorized_mutations,
                 "divergent_quest_outcomes": branch_a["quest_status"] != branch_b["quest_status"],
                 "divergent_faction_outcomes": branch_a["faction_op_status"] != branch_b["faction_op_status"],
                 "private_quest_hidden_on_ignore": branch_b["player_safe_quest_count"] == 0,
+                "subjective_claims_recorded": branch_a["subjective_claims_added"] + branch_b["subjective_claims_added"],
+                "omniscient_exposures": branch_a["omniscient_exposures"] + branch_b["omniscient_exposures"],
                 "mara_tier_ally": branch_a["mara_tier"],
                 "mara_disposition_diverged": branch_a["mara_player_disposition"] != branch_b["mara_player_disposition"],
                 "live_model_calls": 0,

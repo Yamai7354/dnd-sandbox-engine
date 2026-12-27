@@ -49,13 +49,18 @@ class GovernanceSwitches(BaseModel):
     starvation_aging_per_turn: float = Field(default=0.15, ge=0.0, le=1.0)
 
     def effective_mode(self, role: str) -> DomainMode:
-        """Resolve effective execution mode for a given role."""
+        """Resolve effective execution mode for a given role.
+
+        Global ``disabled`` disables all roles.
+        Global ``shadow`` caps both ``active`` and ``deterministic`` to ``shadow``
+        so global shadow mode can NEVER commit canonical mutations.
+        """
         if self.mode == "disabled":
             return "disabled"
         role_mode = self.domain_modes.get(role.lower(), self.mode)
         if role_mode == "disabled":
             return "disabled"
-        if self.mode == "shadow" and role_mode == "active":
+        if self.mode == "shadow" and role_mode in ("active", "deterministic"):
             return "shadow"
         return role_mode
 

@@ -100,11 +100,55 @@ class KGKCapabilityBridge:
         ]
 
     def project_entry(self, entry: ProjectionOutboxEntry) -> tuple[bool, str]:
-        """Idempotently project a single outbox entry into its scoped namespace."""
+        """Idempotently project a single outbox entry into scoped storage and durable KGK."""
         if not is_allowed_namespace(entry.target_namespace):
             return False, f"forbidden_namespace:{entry.target_namespace}"
         if entry.outbox_id in self._projected_ids:
             return True, "already_projected"
+
+        # Write to actual durable KGK storage when a CampaignMemoryScope (or kernel) is attached
+        if self._memory_scope is not None:
+            kernel = getattr(self._memory_scope, "_kernel", None)
+            if kernel is not None:
+                try:
+                    from models.entity import EntityCreate
+                    from models.relation import RelationCreate
+                    from models.statement import StatementCreate
+                    from namespaces import Namespace
+                    from provenance.models import ProvenanceRecord
+
+                    if kernel.namespaces.get(entry.target_namespace) is None:
+                        kernel.register_namespace(
+                            Namespace(
+                                id=entry.target_namespace,
+                                parent_id=None,
+                                description=f"Isolated governance projection {entry.target_namespace}",
+                            ),
+                            actor="noesis-governance-outbox",
+                        )
+                    scoped_handle = kernel.scope(entry.target_namespace, actor="noesis-governance-outbox")
+                    scoped_handle.ingest(
+                        StatementCreate(
+                            subject=EntityCreate(label=entry.subject_key, type="Entity", namespace=entry.target_namespace),
+                            relation=RelationCreate(label=entry.predicate, namespace=entry.target_namespace),
+                            object=EntityCreate(label=entry.object_key, type="Entity", namespace=entry.target_namespace),
+                            provenance=ProvenanceRecord(
+                                source="noesis_governance",
+                                source_id=entry.outbox_id,
+                                confidence=1.0,
+                                metadata={
+                                    "event_id": entry.event_id,
+                                    "event_kind": entry.event_kind,
+                                    "revision": entry.revision,
+                                    "branch_generation": entry.branch_generation,
+                                },
+                            ),
+                            namespace=entry.target_namespace,
+                            properties=dict(entry.payload),
+                        )
+                    )
+                except Exception as exc:
+                    return False, f"kgk_project_failed:{exc}"
 
         rec = ProjectionRecord(
             outbox_id=entry.outbox_id,

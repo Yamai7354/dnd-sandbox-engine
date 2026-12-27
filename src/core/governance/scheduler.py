@@ -40,6 +40,7 @@ class ScheduledJob(BaseModel):
     status: Literal["pending", "deferred", "running", "completed", "cancelled", "superseded", "shadow_logged"] = "pending"
     reason: str = ""
     enqueued_at_world_time: int = 0
+    event_snapshot: dict[str, Any] | None = None
     ts: int = Field(default_factory=lambda: int(time.time()))
 
     def effective_priority(self, aging_per_turn: float) -> float:
@@ -119,6 +120,7 @@ class BoundedEventDispatcher:
                     status="deferred",
                     reason=f"causal_depth_limit:{causal_depth}>{self.switches.max_causal_depth}",
                     enqueued_at_world_time=world_time,
+                    event_snapshot=event.model_dump(),
                 )
             else:
                 job = ScheduledJob(
@@ -131,6 +133,7 @@ class BoundedEventDispatcher:
                     base_pressure=pressure,
                     status="pending",
                     enqueued_at_world_time=world_time,
+                    event_snapshot=event.model_dump(),
                 )
             jobs.append(job)
             existing_keys.add(dkey)
@@ -156,9 +159,14 @@ class BoundedEventDispatcher:
             and j.branch_generation == branch_generation
             and j.causal_depth <= self.switches.max_causal_depth
         ]
-        # Stable deterministic ordering: effective priority desc, job_id asc
+        # Stable deterministic ordering: effective priority desc, then role/agent/event asc (never random UUID)
         candidates.sort(
-            key=lambda j: (-j.effective_priority(self.switches.starvation_aging_per_turn), j.job_id)
+            key=lambda j: (
+                -j.effective_priority(self.switches.starvation_aging_per_turn),
+                j.role.value,
+                j.agent_id,
+                j.event_id,
+            )
         )
 
         selected: list[ScheduledJob] = []

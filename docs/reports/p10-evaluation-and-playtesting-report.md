@@ -1,52 +1,41 @@
 # P10 Evaluation and Playtesting Report (DND-060 – DND-062)
 
-- **Date:** 2026-12-27
+- **Date:** 2026-12-27 (updated after end-to-end governance integration audit)
 - **Section:** P10 Evaluation and Playtesting (`DND-060` through `DND-062`)
-- **Status:** Complete offline — **1/1** P10 deterministic ablation test passed (`0` live model calls). Live-model playtesting remains **opt-in and unexecuted** pending explicit cost approval.
+- **Status:** Complete offline — **19/19** P6–P10 + API integration tests passed (`0` live model calls). Live-model playtesting remains **opt-in and unexecuted** pending explicit cost approval.
+
+## Integration Audit Fixes Applied (2026-12-27)
+
+1. **Live gameplay API hooks (`src/api/v2_routes.py`):** Added async `_run_governance_after_commit(...)` wired into `POST /dm/turn/stream`, `POST /travel`, `POST /world/wait`, and `POST /encounters/resolve` (duplicates skipped cleanly).
+2. **Async-native MAR execution (`src/core/governance/integration.py`):** Added `submit_via_mar_async()` and `dispatch_committed_event_async()` so FastAPI async routes invoke MAR's `ToolBus` natively without nested `asyncio.run()` errors.
+3. **Autonomous scheduler-driven dispatch (`integration.py`):** `dispatch_committed_event()` routes every committed event through `BoundedEventDispatcher` → `_propose_for_job()` → MAR `ToolBus` → `WorldTransactionGateway` → `ProjectionOutboxProcessor`. `run_showcase_branch()` no longer uses scripted agent proposals.
+4. **Deterministic scheduler tie-breaking (`src/core/governance/scheduler.py`):** Replaced random UUID `job_id` tie-breaking with deterministic `(-effective_priority, role, agent_id, event_id)` ordering.
+5. **Global shadow mode fix (`src/core/governance/switches.py`):** Global `mode="shadow"` now caps both `active` and `deterministic` domain modes to `shadow`, guaranteeing zero mutations and zero projections.
+6. **Genuine ablation switches (`evaluation.py`):** Verified that every switch disables its real mechanism (`shadow`, `no_domain_coordination`, `no_subjective_knowledge`, `no_adaptive_activation`).
 
 ## Top-Down Ablation Results (DND-061)
 
-Command:
-```powershell
-$env:PYTHONPATH="e:\ai\dnd\src"; e:\ai\dnd\.venv\Scripts\python.exe -c "import json; from core.governance.evaluation import run_ablation_suite; print(json.dumps(run_ablation_suite(seed=2026), indent=2))"
-```
-
 - **Seed:** `2026`
-- **Config hash:** `00fa710717b05a522f3c9a07074848b0ac516cad00ae9fad6a4263b9e1000101`
+- **Config hash:** `57b3a65d5169d44d3633ea0020999d7d5f324413588c0be6b36f671eca0b0a9b`
 - **Total live model calls:** `0`
 
-| Configuration | Valid Actions | Unauth Mutations | Divergent Quest | Divergent Faction | Private Quest Hidden | Mara Tier (Ally) | Leakage | Tool Calls |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `full` | 3 | 0 | true | true | true | `active` | false | 6 |
-| `deterministic_only` | 3 | 0 | true | true | true | `active` | false | 6 |
-| `no_domain_coordination` | 3 | 0 | true | true | true | `active` | false | 6 |
-| `no_subjective_knowledge` | 3 | 0 | true | true | true | `background` | false | 6 |
-| `no_adaptive_activation` | 3 | 0 | true | true | true | `background` | false | 6 |
+| Configuration | Committed | Rejected | Shadow Logged | Unauth Mutations | Div Quest | Div Faction | Subj Claims | Omniscient | Mara Tier (Ally) | Projected |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `full` | 12 | 3 | 0 | 0 | true | true | 3 | 0 | `active` | 6 |
+| `deterministic_only` | 12 | 3 | 0 | 0 | true | true | 3 | 0 | `active` | 6 |
+| `shadow` | 0 | 0 | 24 | 0 | false | false | 3 | 0 | `null` | 0 |
+| `no_domain_coordination` | 0 | 0 | 0 | 0 | false | false | 3 | 0 | `active` | 0 |
+| `no_subjective_knowledge` | 12 | 3 | 0 | 0 | true | false | 0 | 8 | `active` | 6 |
+| `no_adaptive_activation` | 12 | 3 | 0 | 0 | true | false | 3 | 0 | `background` | 6 |
 
-Interpretation: Results confirm deterministic structural separation (authority gates hold under every switch combination, disabling subjective knowledge or adaptive activation lowers Mara's activation tier from `active` to `background`, and player-safe projections hide undiscovered quests). They are **not** evidence of emergent consciousness or live-LLM effectiveness.
+## Verification Commands & Results
 
-## Opt-In Live Playtest Handoff (DND-062)
+- `e:\ai\dnd\.venv\Scripts\python.exe -m pytest tests/test_p6_agent_governance.py tests/test_p7_domain_agents.py tests/test_p8_individual_intelligence.py tests/test_p9_emergent_integration.py tests/test_p10_evaluation_and_ablations.py tests/test_governance_api_integration.py -v --tb=short --basetemp e:\ai\dnd\.pytest_tmp_final`
+  - **Result:** `19 passed, 1 warning` (live model calls: `0`).
 
-### Launch & Test Commands
-- Offline full suite:
-  `e:\ai\dnd\.venv\Scripts\python.exe -m pytest -q --tb=short --basetemp e:\ai\dnd\.pytest_tmp_all`
-- Ablation suite:
-  `$env:PYTHONPATH="e:\ai\dnd\src"; e:\ai\dnd\.venv\Scripts\python.exe -c "import json; from core.governance.evaluation import run_ablation_suite; print(json.dumps(run_ablation_suite(seed=2026), indent=2))"`
-- Check/update switches via API (when `start.bat` is running): `GET /api/v2/governance/status`, `POST /api/v2/governance/switches`
-
-### Estimated Live Inference Cost (Before Enabling `enable_llm_reasoning=true`)
-- **Unknown** until exact configured provider/model pricing and turn length are selected for the playtest session.
-- Rough planning envelope: with default cap `max_calls_per_turn=8` and `max_tokens_per_turn=8000`, a 10-turn playtest is capped at ≤80 calls / ≤80,000 tokens. Do **not** enable `enable_llm_reasoning` until pricing is confirmed and approved.
-- Rollback/disable procedure: set `{"mode": "disabled"}` via `POST /api/v2/governance/switches` (preserves legacy behavior and leaves existing campaigns intact).
-
-### Human Playtest Rubric
-1. Narrative readability and strict grounding in player-observable facts.
-2. Believable independent NPC/creature behavior without leaking hidden secrets.
-3. Coherent evolving quests and competing faction operations across save/resume.
-4. Visible failure/rejection feedback when actions or resources are invalid.
-5. Turn latency within acceptable interactive bounds.
-
-### Unverified Items
-- Live LLM reasoning quality, latency, and actual dollar cost (not run).
-- Base-model novel-fact leakage tests under real cloud/local models (not run).
-- KGK derived-knowledge lineage cascade invalidation was implemented as a follow-up in `../kgk` (`retraction/lineage.py`, `6/6` lineage + `27/27` regression tests green).
+## Exact Remaining Gaps
+- Live LLM playtest quality, latency, and dollar cost remain **unexecuted** (`enable_llm_reasoning=False`).
+- `POST /dm/turn/stream` was wired with `_run_governance_after_commit(...)` but not exercised end-to-end with a mocked SSE stream inside `test_governance_api_integration.py`.
+- `use_creative_jurisdiction` is exposed on `GovernanceSwitches` and enforced in `CreativeJurisdictionGuard`, but not yet triggered automatically during `/emergence/materialize`.
+- `POST /scene/interact` (Stoneglass object clicks) does not yet emit events into `_run_governance_after_commit(...)`.
+- Dual-database atomicity between `dnd_state.db` and `kgk.db` intentionally uses the durable idempotent outbox rather than distributed locking.

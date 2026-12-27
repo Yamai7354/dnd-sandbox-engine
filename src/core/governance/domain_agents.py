@@ -550,8 +550,111 @@ def handle_update_story_thread(db, host_ctx: HostContext, proposal: Proposal, si
     return True, f"story_thread_{new_status}", [], []
 
 
+def handle_propose_actor_action(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    """Apply a validated individual NPC or creature action through the gateway."""
+    from .cognition import ActorActivity, adapt_from_experience, load_activities, load_cognition_profiles, save_activities, save_cognition_profiles
+
+    actor_id = proposal.target_id
+    actor = next((a for a in sim.npc_actors if a.npc_id == actor_id), None)
+    if actor is None:
+        return False, f"actor_not_found:{actor_id}", [], []
+    if actor.status != "active":
+        return False, f"actor_not_active:{actor.status}", [], []
+
+    action = str(proposal.payload.get("action") or "hold")
+    reason = str(proposal.payload.get("reason") or "")
+    actor.next_action = action
+    actor.last_acted_time = sim.world_time
+
+    # Record activity & optional bounded adaptation inside the same local transaction
+    activities = load_activities(db, host_ctx.campaign_id, host_ctx.world_id)
+    activities.append(
+        ActorActivity(
+            actor_id=actor_id,
+            goal=actor.goals[0] if actor.goals else "observe",
+            intended_action=action,
+            attempted_action=action,
+            status="intended",
+            updated_at_time=sim.world_time,
+        )
+    )
+    save_activities(db, host_ctx.campaign_id, host_ctx.world_id, activities, commit=False)
+
+    disp_delta = proposal.payload.get("disposition_delta")
+    if disp_delta is not None:
+        profiles = load_cognition_profiles(db, host_ctx.campaign_id, host_ctx.world_id)
+        prof = profiles.get(actor_id)
+        if prof is not None:
+            adapt_from_experience(
+                prof,
+                target_id=str(proposal.payload.get("disposition_target") or "player"),
+                disposition_delta=float(disp_delta),
+                routine=proposal.payload.get("routine"),
+            )
+            save_cognition_profiles(db, host_ctx.campaign_id, host_ctx.world_id, profiles, commit=False)
+
+    ev = WorldEvent(
+        due_time=sim.world_time,
+        kind="npc_action",
+        title=f"{actor.name} acted ({action})",
+        detail=reason,
+        location=actor.location,
+        affected_entities=[actor_id],
+        source=f"agent:{host_ctx.agent_id}",
+        discoverable=False,  # Internal actor intentions stay private
+    )
+    outbox = [
+        {
+            "event_id": ev.event_id,
+            "event_kind": "propose_actor_action",
+            "target_namespace": f"dnd:npc:{host_ctx.campaign_id}:{actor_id}",
+            "subject_key": actor_id,
+            "predicate": "acted",
+            "object_key": action,
+            "payload": {"reason": reason, "world_time": sim.world_time},
+        }
+    ]
+    return True, f"actor_action:{action}", [ev], outbox
+
+
+def handle_update_intention(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    from .cognition import ActorActivity, load_activities, save_activities
+
+    actor_id = proposal.target_id
+    activities = load_activities(db, host_ctx.campaign_id, host_ctx.world_id)
+    activities.append(
+        ActorActivity(
+            actor_id=actor_id,
+            goal=str(proposal.payload.get("goal") or "observe"),
+            intended_action=str(proposal.payload.get("intended_action") or "hold"),
+            status="intended",
+            updated_at_time=sim.world_time,
+        )
+    )
+    save_activities(db, host_ctx.campaign_id, host_ctx.world_id, activities, commit=False)
+    return True, "intention_updated", [], []
+
+
+def handle_adapt_disposition(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    from .cognition import adapt_from_experience, load_cognition_profiles, save_cognition_profiles
+
+    actor_id = proposal.target_id
+    profiles = load_cognition_profiles(db, host_ctx.campaign_id, host_ctx.world_id)
+    prof = profiles.get(actor_id)
+    if prof is None:
+        return False, f"profile_not_found:{actor_id}", [], []
+    adapt_from_experience(
+        prof,
+        target_id=str(proposal.payload.get("target_id") or "player"),
+        disposition_delta=float(proposal.payload.get("disposition_delta", 0.0)),
+        routine=proposal.payload.get("routine"),
+    )
+    save_cognition_profiles(db, host_ctx.campaign_id, host_ctx.world_id, profiles, commit=False)
+    return True, "disposition_adapted", [], []
+
+
 def register_domain_handlers(gateway) -> None:
-    """Register all P6/P7 domain handlers on a ``WorldTransactionGateway``."""
+    """Register all P6/P7/P8 domain and actor handlers on a ``WorldTransactionGateway``."""
     gateway.register_handler(CommandKind.PROPOSE_QUEST.value, handle_propose_quest)
     gateway.register_handler(CommandKind.TRANSITION_QUEST.value, handle_transition_quest)
     gateway.register_handler(CommandKind.REWARD_QUEST.value, handle_reward_quest)
@@ -565,3 +668,6 @@ def register_domain_handlers(gateway) -> None:
     gateway.register_handler(CommandKind.UPDATE_POPULATION.value, handle_update_population)
     gateway.register_handler(CommandKind.CREATE_STORY_THREAD.value, handle_create_story_thread)
     gateway.register_handler(CommandKind.UPDATE_STORY_THREAD.value, handle_update_story_thread)
+    gateway.register_handler(CommandKind.PROPOSE_ACTOR_ACTION.value, handle_propose_actor_action)
+    gateway.register_handler(CommandKind.UPDATE_INTENTION.value, handle_update_intention)
+    gateway.register_handler(CommandKind.ADAPT_DISPOSITION.value, handle_adapt_disposition)

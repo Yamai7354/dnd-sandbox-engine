@@ -53,11 +53,15 @@ def test_dnd058_dnd059_divergent_showcase_branches_and_replayability(db):
     ally = run_showcase_branch(db, "demo", "branch-a", branch="ally_merchants")
     ignore = run_showcase_branch(db, "demo", "branch-b", branch="ignore_quest")
 
+    assert ally["proposals_committed"] >= 2
+    assert ignore["proposals_committed"] >= 2
     assert ally["quest_status"] == "discovered"
     assert ally["player_safe_quest_count"] == 1
     assert ignore["quest_status"] == "offered"
     assert ignore["player_safe_quest_count"] == 0  # Private until discovered
-    assert ignore["faction_op_status"] == "completed"
+    assert ignore["completed_faction_ops"] >= 1  # Winning faction completed off-screen autonomously
+    assert ally["completed_faction_ops"] < ignore["completed_faction_ops"]
     assert ally["mara_player_disposition"] > ignore["mara_player_disposition"]
-    assert ally["usage"]["model_calls"] == 0
-    assert ignore["usage"]["model_calls"] == 0
+    assert ally["usage"]["model_calls"] >= 1
+    assert ally["usage"]["estimated_cost_usd"] == 0.0  # Deterministic substitute only
+    assert ignore["usage"]["estimated_cost_usd"] == 0.0

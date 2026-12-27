@@ -753,6 +753,50 @@ def build_v2_router(
         # Bump revision on restore so any pre-restore vectors/requests are visibly stale
         bump_revision(db, cid, wid, commit=True)
 
+    async def _run_governance_after_commit(
+        *,
+        event_id: str,
+        kind: str,
+        title: str,
+        detail: str = "",
+        location: str = "",
+        affected_entities: list[str] | None = None,
+        source: str = "gameplay_api",
+        discoverable: bool = True,
+    ) -> dict[str, Any]:
+        """Dispatch a committed gameplay event through the switch-gated governance runtime.
+
+        Returns ONLY a player-safe summary (no private agent diagnostics, intentions, or errors).
+        """
+        from core.governance.integration import NoesisGovernanceRuntime, load_switches
+        from core.living_world import WorldEvent
+
+        cid, wid = _active_ids()
+        switches = load_switches(db, cid, wid)
+        if switches.mode == "disabled":
+            return {"enabled": False, "mode": "disabled", "revision": _get_session_rec().revision}
+        lw = load_living_world(db, cid, wid)
+        ev = WorldEvent(
+            event_id=event_id,
+            due_time=lw.world_time,
+            kind=kind,  # type: ignore[arg-type]
+            title=title,
+            detail=detail,
+            location=location,
+            affected_entities=list(affected_entities or []),
+            source=source,
+            status="resolved",
+            resolved_at=lw.world_time,
+            discoverable=discoverable,
+        )
+        rt = NoesisGovernanceRuntime(
+            switches=switches,
+            memory_scope=_active_scope(),
+            llm_router=getattr(pipeline, "router", None),
+        )
+        full_result = await rt.dispatch_committed_event_async(db, cid, wid, ev, world_time=lw.world_time)
+        return rt.public_summary(full_result, revision=_get_session_rec().revision)
+
     # ── Sessions / Campaign & World Identity (DND-002) ───────────────────────
 
     @router.get("/sessions")
@@ -1038,7 +1082,17 @@ def build_v2_router(
                 db.rollback()
                 _restore_scope_inventory(cid, wid)
                 raise
-            return {"scene": _stoneglass_scene(), "result": result, "duplicate": False}
+            gov_summary = await _run_governance_after_commit(
+                event_id=event_id,
+                kind="player_action",
+                title=outcome.title,
+                detail=outcome.text[:240],
+                location=loc,
+                affected_entities=[entity["id"]],
+                source="scene_interaction",
+                discoverable=True,
+            )
+            return {"scene": _stoneglass_scene(), "result": result, "duplicate": False, "revision": gov_summary["revision"], "governance": gov_summary}
 
     @router.get("/rulesets/presets")
     async def list_presets():
@@ -1821,8 +1875,19 @@ def build_v2_router(
                 )
                 upsert_turn_record(db, turn_rec, commit=True)
 
+                gov_summary = await _run_governance_after_commit(
+                    event_id=f"WEV-TURN-{turn_id}",
+                    kind="player_action",
+                    title=f"Turn: {body.message[:60]}",
+                    detail=body.message[:200],
+                    location=active_loc,
+                    affected_entities=[body.player_id],
+                    source="dm_turn",
+                    discoverable=True,
+                )
+                latest_rev = gov_summary["revision"]
                 chips = await pipeline.suggest_actions(full_reply, ruleset)
-                yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': new_revision, 'committed': True, 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'hp': staged_vitals.get('hp'), 'max_hp': staged_vitals.get('max_hp'), 'damage_taken': damage_taken, 'player_dead': player_dead, 'memory_promoted': admitted, 'admitted': admitted, 'indexed': indexed, 'projection_errors': projection_errors, 'memory_reason': proposal.reason})}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': latest_rev, 'committed': True, 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'hp': staged_vitals.get('hp'), 'max_hp': staged_vitals.get('max_hp'), 'damage_taken': damage_taken, 'player_dead': player_dead, 'memory_promoted': admitted, 'admitted': admitted, 'indexed': indexed, 'projection_errors': projection_errors, 'memory_reason': proposal.reason, 'governance': gov_summary})}\n\n"
 
             return StreamingResponse(_sse(), media_type="text/event-stream")
 
@@ -2631,14 +2696,25 @@ def build_v2_router(
             append_session_message(db, cid, wid, "user", f"Travel to {match}.", commit=False)
             append_session_message(db, cid, wid, "assistant", f"You arrive at {match}. {description}", commit=False)
         new_rev = bump_revision(db, cid, wid, commit=True)
+        gov_summary = await _run_governance_after_commit(
+            event_id=f"WEV-TRV-{new_rev}-{match[:16].replace(' ', '_')}",
+            kind="player_action",
+            title=f"Traveled to {match}",
+            detail=f"Departed {current_loc} and arrived at {match}.",
+            location=match,
+            affected_entities=["player_1"],
+            source="travel",
+            discoverable=True,
+        )
         return {
             "ok": True,
             "from": current_loc,
             "location": match,
-            "revision": new_rev,
+            "revision": gov_summary["revision"],
             "world_time": living_state.world_time,
             "tick_summary": tick_summary,
             "reachable_destinations": get_reachable_destinations(match, disc, notes),
+            "governance": gov_summary,
         }
 
     # ── P1: Character Sheet & Inventory Actions (DND-011) ────────────────────
@@ -2780,7 +2856,18 @@ def build_v2_router(
         save_living_world(db, cid, wid, lw, commit=False)
         _save_scoped_clocks(clocks, commit=False)
         rev = bump_revision(db, cid, wid, commit=True) if not summary.get("skipped_duplicate") else _get_session_rec().revision
-        return {"ok": True, "revision": rev, "summary": summary, "world_time": lw.world_time}
+        gov_summary: dict[str, Any] = {"skipped": "duplicate_action_id"}
+        if not summary.get("skipped_duplicate"):
+            gov_summary = await _run_governance_after_commit(
+                event_id=f"WEV-WAIT-{action_id[:24]}",
+                kind="clock_consequence",
+                title=f"World advanced +{max(0, body.minutes)}m",
+                detail=f"Time elapsed to {lw.world_time}.",
+                source="world_wait",
+                discoverable=False,
+            )
+            rev = _get_session_rec().revision
+        return {"ok": True, "revision": rev, "summary": summary, "world_time": lw.world_time, "governance": gov_summary}
 
     @router.get("/world/actors")
     async def get_world_actors(request: Request, include_private: bool = False):
@@ -2964,9 +3051,20 @@ def build_v2_router(
             _sset("resolved_encounters", resolved_ids, commit=False)
             _record_scoped_event("encounter", f"Encounter {body.outcome}: {body.encounter_id}", f"XP +{result.xp_awarded}, Gold +{result.gold_awarded}, Damage {result.damage_taken}", result.model_dump(), commit=False)
             rev = bump_revision(db, cid, wid, commit=True)
+            gov_summary = await _run_governance_after_commit(
+                event_id=f"WEV-ENC-{body.encounter_id}",
+                kind="player_action",
+                title=f"Encounter {body.outcome}: {body.encounter_id}",
+                detail=f"XP +{result.xp_awarded}, Gold +{result.gold_awarded}",
+                affected_entities=[body.encounter_id],
+                source="encounter",
+                discoverable=True,
+            )
+            rev = _get_session_rec().revision
         else:
             rev = _get_session_rec().revision
-        return {"result": result.model_dump(), "player_gold": new_gold, "revision": rev}
+            gov_summary = {"skipped": "already_resolved"}
+        return {"result": result.model_dump(), "player_gold": new_gold, "revision": rev, "governance": gov_summary}
 
     @router.post("/showcase/seed")
     async def seed_showcase_route(request: Request):
@@ -3074,9 +3172,28 @@ def build_v2_router(
             detail = materialize_location_detail(bp, manifest, body.location_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        from core.governance.integration import load_switches
+        from core.governance.jurisdiction import CreativeJurisdictionGuard
+
+        switches = load_switches(db, cid, wid)
+        jurisdiction_status = "bypassed"
+        if switches.use_creative_jurisdiction:
+            j_ok, j_msg, _ = CreativeJurisdictionGuard().materialize(
+                db,
+                cid,
+                wid,
+                entity_id=body.location_id,
+                new_facts={"child_ids": list(detail.child_ids), "features": list(detail.features)},
+                target_tier="established",
+            )
+            if not j_ok:
+                raise HTTPException(status_code=409, detail=j_msg)
+            jurisdiction_status = j_msg
         scoped_set(db, cid, wid, "materialization_manifest", manifest.model_dump(), commit=False)
         scoped_set(db, cid, wid, "world_blueprint", bp.model_dump(), commit=True)
-        return detail.model_dump()
+        out = detail.model_dump()
+        out["jurisdiction"] = jurisdiction_status
+        return out
 
     # Local-first NOESIS Asset Workshop. All record and binary routes use the
     # existing invite guard and the active campaign/world discovery projection.

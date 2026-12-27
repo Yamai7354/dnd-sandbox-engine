@@ -214,6 +214,48 @@ class DeterministicActorReasoner:
         return {"action": "hold", "reason": "low_pressure", "source": "deterministic"}
 
 
+class ModelRouterActorReasoner:
+    """Optional LLM actor reasoner bound to the existing ``ModelRouter`` (disabled by default).
+
+    Refuses to invoke the router unless ``enabled=True`` is explicitly passed after approval.
+    """
+
+    def __init__(self, router: Any, *, enabled: bool = False, task_type: str = "logic") -> None:
+        self._router = router
+        self._enabled = enabled
+        self._task_type = task_type
+
+    async def reason_async(self, actor_ctx: dict[str, Any], pressure: float, *, usage_ledger: Any | None = None) -> dict[str, Any]:
+        if not self._enabled:
+            raise PermissionError("LLM actor reasoning is disabled pending explicit cost approval.")
+        import json
+
+        prompt = (
+            "Choose one concise JSON action object {\"action\": str, \"reason\": str} "
+            f"for actor context (pressure={pressure}):\n{json.dumps(actor_ctx)}"
+        )
+        raw = await self._router.generate_text(
+            messages=[{"role": "user", "content": prompt}],
+            task_type=self._task_type,
+        )
+        if usage_ledger is not None:
+            usage_ledger.record_model_call(
+                provider="model_router",
+                model=str(getattr(self._router, "logic_model", "unknown")),
+                input_tokens=None,
+                output_tokens=None,
+                estimated_cost_usd=None,
+                is_substitute=False,
+            )
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("action"):
+                return {"action": str(parsed["action"]), "reason": str(parsed.get("reason") or ""), "source": "model_router"}
+        except Exception:
+            pass
+        return {"action": "hold", "reason": "unparseable_model_output", "source": "model_router"}
+
+
 def compute_actor_pressure(profile: ActorCognitionProfile, *, has_new_evidence: bool = False, has_conflict: bool = False) -> float:
     """Compute domain/actor urgency pressure (distinct from compute governor availability)."""
     need_pressure = max(profile.needs.values()) if profile.needs else 0.0
