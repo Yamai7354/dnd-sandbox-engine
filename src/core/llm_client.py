@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from openai import AsyncOpenAI
 
 from .ai_clients import openrouter_extra_body
+from .diagnostics import trace_store
 
 
 # ---------------------------------------------------------------------------
@@ -185,17 +186,25 @@ class ModelRouter:
             model = model_override
         t0 = time.monotonic()
         entry = {
-            "id":            uuid.uuid4().hex[:8],
-            "ts":            datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "task_type":     task_type,
-            "model":         model,
-            "system_prompt": system_prompt[:200],
-            "prompt":        prompt[:600],
-            "response":      None,
-            "duration_ms":   None,
-            "ok":            False,
-            "error":         None,
-            "streaming":     False,
+            "id":                uuid.uuid4().hex[:8],
+            "ts":                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "task_type":         task_type,
+            "model":             model,
+            "system_prompt":     system_prompt[:200],
+            "prompt":            prompt[:600],
+            "response":          None,
+            "duration_ms":       None,
+            "ttft_ms":           None,
+            "finish_reason":     None,
+            "max_tokens":        None,
+            "truncated":         False,
+            "prompt_tokens":     None,
+            "completion_tokens": None,
+            "total_tokens":      None,
+            "ok":                False,
+            "error":             None,
+            "error_type":        None,
+            "streaming":         False,
         }
         try:
             url = self.story_url if task_type in _STORY_TASKS else self.logic_url
@@ -212,17 +221,44 @@ class ModelRouter:
             if extra:
                 kwargs["extra_body"] = extra
             response = await client.chat.completions.create(**kwargs)
-            text = response.choices[0].message.content
-            entry["response"] = text[:1000]
+            choice = response.choices[0]
+            text = choice.message.content
+            fr = getattr(choice, "finish_reason", None)
+            usage = getattr(response, "usage", None)
+            entry["finish_reason"] = fr
+            entry["truncated"] = fr == "length"
+            if usage is not None:
+                entry["prompt_tokens"] = getattr(usage, "prompt_tokens", None)
+                entry["completion_tokens"] = getattr(usage, "completion_tokens", None)
+                entry["total_tokens"] = getattr(usage, "total_tokens", None)
+            entry["response"] = (text or "")[:1000]
             entry["ok"] = True
             return text
         except Exception as e:
+            entry["error_type"] = type(e).__name__
             entry["error"] = str(e)[:400]
             print(f"[LLM] Error for task '{task_type}' (profile: {self._active}): {e}")
             raise RuntimeError(f"LLM generation failed for task '{task_type}': {e}") from e
         finally:
             entry["duration_ms"] = round((time.monotonic() - t0) * 1000)
             _call_log.append(entry)
+            trace_store.record_llm_call(entry)
+            trace_store.record_quick(
+                kind="llm_call",
+                label=f"{task_type}:{model}",
+                anchor="llm_generate",
+                status="failed" if not entry["ok"] else ("truncated" if entry["truncated"] else "ok"),
+                duration_ms=entry["duration_ms"],
+                detail={
+                    "task_type": task_type,
+                    "model": model,
+                    "finish_reason": entry["finish_reason"],
+                    "truncated": entry["truncated"],
+                    "prompt_tokens": entry["prompt_tokens"],
+                    "completion_tokens": entry["completion_tokens"],
+                },
+                reason=entry["error"] or "",
+            )
 
     async def generate_text_stream(
         self,
@@ -243,17 +279,25 @@ class ModelRouter:
             model = model_override
         t0 = time.monotonic()
         entry = {
-            "id":            uuid.uuid4().hex[:8],
-            "ts":            datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "task_type":     task_type,
-            "model":         model,
-            "system_prompt": system_prompt[:200],
-            "prompt":        prompt[:600],
-            "response":      None,
-            "duration_ms":   None,
-            "ok":            False,
-            "error":         None,
-            "streaming":     True,
+            "id":                uuid.uuid4().hex[:8],
+            "ts":                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "task_type":         task_type,
+            "model":             model,
+            "system_prompt":     system_prompt[:200],
+            "prompt":            prompt[:600],
+            "response":          None,
+            "duration_ms":       None,
+            "ttft_ms":           None,
+            "finish_reason":     None,
+            "max_tokens":        max_tokens,
+            "truncated":         False,
+            "prompt_tokens":     None,
+            "completion_tokens": None,
+            "total_tokens":      None,
+            "ok":                False,
+            "error":             None,
+            "error_type":        None,
+            "streaming":         True,
         }
         collected: list[str] = []
         try:
@@ -275,12 +319,28 @@ class ModelRouter:
                 kwargs["max_tokens"] = max_tokens
             stream = await client.chat.completions.create(**kwargs)
             async for chunk in stream:
-                content = chunk.choices[0].delta.content
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    entry["prompt_tokens"] = getattr(usage, "prompt_tokens", entry["prompt_tokens"])
+                    entry["completion_tokens"] = getattr(usage, "completion_tokens", entry["completion_tokens"])
+                    entry["total_tokens"] = getattr(usage, "total_tokens", entry["total_tokens"])
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                fr = getattr(choice, "finish_reason", None)
+                if fr:
+                    entry["finish_reason"] = fr
+                    if fr == "length":
+                        entry["truncated"] = True
+                content = getattr(choice.delta, "content", None)
                 if content is not None:
+                    if entry["ttft_ms"] is None:
+                        entry["ttft_ms"] = round((time.monotonic() - t0) * 1000)
                     collected.append(content)
                     yield content
             entry["ok"] = True
         except Exception as e:
+            entry["error_type"] = type(e).__name__
             entry["error"] = str(e)[:400]
             print(f"[LLM] Stream error for task '{task_type}' (profile: {self._active}): {e}")
             raise RuntimeError(f"LLM stream failed for task '{task_type}': {e}") from e
@@ -288,6 +348,25 @@ class ModelRouter:
             entry["response"] = "".join(collected)[:1000]
             entry["duration_ms"] = round((time.monotonic() - t0) * 1000)
             _call_log.append(entry)
+            trace_store.record_llm_call(entry)
+            trace_store.record_quick(
+                kind="llm_stream",
+                label=f"{task_type}:{model}",
+                anchor="llm_stream",
+                status="failed" if not entry["ok"] else ("truncated" if entry["truncated"] else "ok"),
+                duration_ms=entry["duration_ms"],
+                detail={
+                    "task_type": task_type,
+                    "model": model,
+                    "finish_reason": entry["finish_reason"],
+                    "max_tokens": max_tokens,
+                    "truncated": entry["truncated"],
+                    "ttft_ms": entry["ttft_ms"],
+                    "prompt_tokens": entry["prompt_tokens"],
+                    "completion_tokens": entry["completion_tokens"],
+                },
+                reason=entry["error"] or "",
+            )
 
     async def generate_image(self, prompt: str, style: str = "base"):
         """Placeholder for ComfyUI image generation."""

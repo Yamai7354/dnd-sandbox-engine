@@ -161,9 +161,35 @@ if errorlevel 1 (
     if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_EXE=%USERPROFILE%\.local\bin\uv.exe"
 )
 
-start /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep 4; Start-Process '%DND_LOCAL_URL%'"
+REM --- Pre-flight port check: prevent silent exit on stale server -----------
+set "PORT_PID="
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$c = Get-NetTCPConnection -LocalPort %DND_APP_PORT% -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.OwningProcess }"`) do set "PORT_PID=%%P"
+if defined PORT_PID (
+    echo.
+    echo  [WARN] Port %DND_APP_PORT% is already in use by PID !PORT_PID!.
+    powershell -NoProfile -Command "Get-Process -Id !PORT_PID! -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, StartTime | Format-Table -AutoSize"
+    choice /C KRQ /N /M "  [K] Kill PID !PORT_PID! and restart, [R] Keep running and exit, [Q] Quit: "
+    if !ERRORLEVEL! geq 2 (
+        echo  Leaving PID !PORT_PID! running.
+        exit /b 0
+    )
+    if !ERRORLEVEL! equ 1 (
+        echo  Stopping PID !PORT_PID!...
+        powershell -NoProfile -Command "Stop-Process -Id !PORT_PID! -Force -ErrorAction Stop"
+        timeout /t 1 /nobreak >nul
+    )
+)
+
+REM Launch browser from its own detached process (never use /b with -WindowStyle Hidden,
+REM which hides start.bat's own shared console window and orphans uvicorn!)
+start "" powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep 4; Start-Process '%DND_LOCAL_URL%'"
 
 cd src
 "%UV_EXE%" run --no-sync python -m uvicorn api.app:app --host %DND_APP_HOST% --port %DND_APP_PORT%
+if errorlevel 1 (
+    echo.
+    echo  [ERROR] Server exited with an error code (!ERRORLEVEL!).
+    echo.
+)
 
 pause

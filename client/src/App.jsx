@@ -8,6 +8,7 @@ import JournalPanel from './components/JournalPanel';
 import RulesPanel from './components/RulesPanel';
 import DiceRoller from './components/DiceRoller';
 import AssetWorkshopPanel from './components/AssetWorkshopPanel';
+import DiagnosticsPanel from './components/DiagnosticsPanel';
 
 const NAV = [
   { id: 'scene', Icon: BookOpen, label: 'Scene' },
@@ -50,6 +51,19 @@ function App() {
   }, [panel, closePanel]);
 
   const returnToMenu = (page = 'main') => { setPanel(null); setSession(null); setMenuPage(page); setBusy(false); };
+  const isDiagnostics = typeof window !== 'undefined' && (
+    window.location.search.includes('diagnostics=1') || window.location.hash === '#diagnostics'
+  );
+  if (isDiagnostics) {
+    return (
+      <DiagnosticsPanel
+        onExit={() => {
+          window.history.replaceState({}, '', window.location.pathname);
+          window.location.reload();
+        }}
+      />
+    );
+  }
   if (!session) return <LaunchMenu initialPage={menuPage} onEnter={next => {setPanel(null);setBusy(true);setSession(next);setMenuPage('main');}}/>;
 
   const current = NAV.find(tab => tab.id === panel);

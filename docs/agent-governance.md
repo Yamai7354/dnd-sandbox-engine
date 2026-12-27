@@ -39,8 +39,10 @@ flowchart TD
     O -->|"idempotent async replay"| K["KGK scoped graph and lineage index (kgk.db)"]
     T --> F["Player-safe discovery and scene view"]
     F --> N["Read-only narrator"]
-    T -.->|"passive only"| L["Diagnostics and usage ledger"]
+    T -.->|"passive only"| L["data/diagnostics.db (hidden analytics)"]
 ```
+
+See [Diagnostics, Trace Anchors, and Realtime Analytics](diagnostics-and-analytics.md) for the hidden dashboard (`?diagnostics=1` / `#diagnostics`), three-database isolation diagram, and time-series API.
 
 ### Agent domains
 

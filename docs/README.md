@@ -18,6 +18,8 @@ a verified end-to-end demonstration.
 | [NOESIS Asset Workshop](artwork-workshop.md) | Local artwork, discovery-safe prompts, manual imports, reusable image library and scene display |
 | [NOESIS launch flow](noesis-launch-flow.md) | Main menu, adventure selection, isolated world launch and resume |
 | [Stoneglass opening](stoneglass-opening.md) | Interactive scene, physical clues, merchant, creature encounter, branch resolution and artwork |
+| [Agent governance](agent-governance.md) | P6–P10 contracts, MAR/KGK integration, bounded scheduling, cognition, and ablations |
+| [Diagnostics & analytics](diagnostics-and-analytics.md) | Hidden diagnostics page, trace anchors, `data/diagnostics.db`, and time-series charts |
 
 ## Running
 

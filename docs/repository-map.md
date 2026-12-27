@@ -101,7 +101,8 @@ All paths below use `/api/v2` unless stated otherwise.
 | World | POST /world/generate | world_generator.py |
 | Saves | GET, POST /dm/saves; POST /dm/saves/{slot_id}/load; DELETE /dm/saves/{slot_id}; POST /dm/reset | v2_routes.py |
 | Graph | GET /kg/stats, /kg/view | kg_viewer.py |
-| Diagnostics | GET /diagnostics | v2_routes.py |
+| Diagnostics | GET /diagnostics, /diagnostics/analytics; POST /diagnostics/clear | diagnostics.py, v2_routes.py |
+| Governance | GET /governance/status; POST /governance/switches | src/core/governance/, v2_routes.py |
 | Speech | GET /speech/status, /speech/voices; POST /speech/tts, /speech/stt | speech.py |
 | Lore | GET, POST /lore; POST /lore/import; DELETE /lore/{entry_id} | lorebook.py |
 | Exchange | GET /campaign/export; POST /campaign/import | v2_routes.py |
@@ -118,6 +119,9 @@ summary). Post-token work may still be running; a token is not a commit.
 | test_ruleset_and_state | Rules, clock and snapshot behavior |
 | test_mar_context_pipeline, test_llm_client | Ordered context and model routing |
 | test_character_creator, test_world_generator, test_story_director | Structured generation and planning |
+| test_p6_agent_governance .. test_p10_evaluation_and_ablations | Governed contracts, MAR bridge, gateway, KGK scopes, domain agents, cognition, jurisdiction, ablations |
+| test_governance_api_integration, test_stoneglass_governed_playtest | Live API hooks, SSE, shadow/disabled modes, durable KGK, Stoneglass scenario |
+| test_diagnostics_anchors | Trace anchors, SQLite persistence (`diagnostics.db`), time-series analytics, invite gating |
 | test_three_state_admission, test_local_world_context | Episode retention and locality |
 | test_kg_contracts_and_seed, test_kg_viewer | Graph schema, catalog and viewer |
 | test_phase1_isolation_and_speech | Namespaces, retrieval and optional speech |

@@ -104,11 +104,13 @@ def get_kg_stats(graph_path: Path) -> dict[str, Any]:
     g = load_networkx_graph(graph_path)
     by_ns = Counter(str(d.get("namespace") or "?") for _, d in g.nodes(data=True))
     by_type = Counter(str(d.get("type") or "?") for _, d in g.nodes(data=True))
+    # Sort Entity to the very bottom so real domain types lead
+    sorted_types = sorted(by_type.items(), key=lambda kv: (kv[0] == "Entity", -kv[1], kv[0]))
     return {
         "nodes": g.number_of_nodes(),
         "edges": g.number_of_edges(),
         "by_namespace": dict(by_ns.most_common()),
-        "by_type": dict(by_type.most_common()),
+        "by_type": dict(sorted_types),
     }
 
 
@@ -151,26 +153,26 @@ def _build_overview_graph(g) -> tuple[list[tuple[str, dict[str, Any]]], list[tup
         ("w:episodes", {"label": f"Episodes ({episode_count})", "type": "Event", "namespace": "dnd:campaign:default"}),
     ]
     edges: list[tuple[str, str, str]] = [
-        ("hub:dnd", "world:default", "has_world"),
-        ("hub:dnd", "cat:shared", "has_catalog"),
-        ("world:default", "w:factions", "has_factions"),
-        ("world:default", "w:npcs", "has_npcs"),
-        ("world:default", "w:characters", "has_characters"),
-        ("world:default", "w:quests", "has_quests"),
-        ("world:default", "w:episodes", "has_episodes"),
-        ("cat:shared", "cat:monsters", "contains"),
-        ("cat:shared", "cat:equipment", "contains"),
-        ("cat:equipment", "cat:items", "contains"),
-        ("cat:equipment", "cat:weapons", "contains"),
-        ("cat:equipment", "cat:armor", "contains"),
-        ("cat:shared", "cat:magic", "contains"),
-        ("cat:shared", "cat:skills", "contains"),
-        ("cat:shared", "cat:conditions", "contains"),
-        ("cat:shared", "cat:classes", "contains"),
-        ("cat:shared", "cat:races", "contains"),
-        ("cat:shared", "cat:feats", "contains"),
-        ("cat:shared", "cat:backgrounds", "contains"),
-        ("cat:shared", "cat:archetypes", "contains"),
+        ("hub:dnd", "world:default", "runs_world"),
+        ("hub:dnd", "cat:shared", "references_catalog"),
+        ("world:default", "w:factions", "hosts_faction"),
+        ("world:default", "w:npcs", "inhabited_by"),
+        ("world:default", "w:characters", "tracks_character"),
+        ("world:default", "w:quests", "tracks_quest"),
+        ("world:default", "w:episodes", "chronicles"),
+        ("cat:shared", "cat:monsters", "catalogs_species"),
+        ("cat:shared", "cat:equipment", "catalogs_gear"),
+        ("cat:equipment", "cat:items", "groups_item"),
+        ("cat:equipment", "cat:weapons", "groups_weapon"),
+        ("cat:equipment", "cat:armor", "groups_armor"),
+        ("cat:shared", "cat:magic", "defines_spell"),
+        ("cat:shared", "cat:skills", "defines_skill"),
+        ("cat:shared", "cat:conditions", "defines_condition"),
+        ("cat:shared", "cat:classes", "defines_class"),
+        ("cat:shared", "cat:races", "defines_race"),
+        ("cat:shared", "cat:feats", "defines_feat"),
+        ("cat:shared", "cat:backgrounds", "defines_background"),
+        ("cat:shared", "cat:archetypes", "defines_archetype"),
     ]
     return nodes, edges
 
@@ -218,7 +220,14 @@ def render_kg_pyvis_html(
                 group=ntype,
             )
         for u, v, rel in ov_edges:
-            net.add_edge(u, v, title=rel, label=rel, color="#475569")
+            net.add_edge(
+                u,
+                v,
+                title=rel,
+                label=rel,
+                color={"color": "#94a3b8", "highlight": "#ff1e7a", "hover": "#2dd4bf", "opacity": 0.92},
+                width=1.8,
+            )
         edge_count = len(ov_edges)
     else:
         # Select nodes via BFS from Hub/World/Category roots so displayed nodes stay connected
@@ -281,7 +290,14 @@ def render_kg_pyvis_html(
         for u, v, data in g.edges(data=True):
             if u in selected_ids and v in selected_ids:
                 rel = str(data.get("relation") or data.get("label") or (data.get("properties") or {}).get("channel") or "")
-                net.add_edge(str(u), str(v), title=html.escape(rel), label=rel[:16] if len(selected) <= 100 else "", color="#334155")
+                net.add_edge(
+                    str(u),
+                    str(v),
+                    title=html.escape(rel),
+                    label=rel[:16] if len(selected) <= 100 else "",
+                    color={"color": "#94a3b8", "highlight": "#ff1e7a", "hover": "#2dd4bf", "opacity": 0.85},
+                    width=1.5,
+                )
                 nodes_with_parent.add(str(v))
                 edge_count += 1
 
@@ -294,7 +310,13 @@ def render_kg_pyvis_html(
             anchor_id = "anchor:episodes"
             net.add_node(anchor_id, label="Episodes Hub", title="All promoted campaign episodes", color="#22d3ee", size=24, shape="dot", group="Event")
             for eid in orphan_events:
-                net.add_edge(anchor_id, str(eid), title="episode", color="#1e3a5f")
+                net.add_edge(
+                    anchor_id,
+                    str(eid),
+                    title="episode",
+                    color={"color": "#38bdf8", "highlight": "#ff1e7a", "hover": "#2dd4bf", "opacity": 0.85},
+                    width=1.5,
+                )
                 edge_count += 1
 
     base_html = net.generate_html(notebook=False)

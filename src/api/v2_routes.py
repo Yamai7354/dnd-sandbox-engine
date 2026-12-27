@@ -350,6 +350,18 @@ def _check_invite_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing invite token.")
 
 
+def _check_diagnostics_access(request: Request) -> None:
+    """Allow direct localhost without a token; require invite token for any remote/tunneled request."""
+    has_proxy_header = any(
+        request.headers.get(h)
+        for h in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip")
+    )
+    host = request.client.host if request.client else ""
+    if host in ("127.0.0.1", "::1") and not has_proxy_header:
+        return
+    _check_invite_token(request)
+
+
 def build_v2_router(
     *,
     db,
@@ -768,13 +780,23 @@ def build_v2_router(
 
         Returns ONLY a player-safe summary (no private agent diagnostics, intentions, or errors).
         """
+        import time
+        from core.diagnostics import trace_store
         from core.governance.integration import NoesisGovernanceRuntime, load_switches
         from core.living_world import WorldEvent
 
+        t0 = time.monotonic()
         cid, wid = _active_ids()
         switches = load_switches(db, cid, wid)
         if switches.mode == "disabled":
             return {"enabled": False, "mode": "disabled", "revision": _get_session_rec().revision}
+        tid = trace_store.start_trace(
+            kind=source,
+            label=f"{source}: {title[:60]}",
+            campaign_id=cid,
+            world_id=wid,
+            metadata={"event_id": event_id, "event_kind": kind, "location": location, "mode": switches.mode},
+        )
         lw = load_living_world(db, cid, wid)
         ev = WorldEvent(
             event_id=event_id,
@@ -794,8 +816,43 @@ def build_v2_router(
             memory_scope=_active_scope(),
             llm_router=getattr(pipeline, "router", None),
         )
-        full_result = await rt.dispatch_committed_event_async(db, cid, wid, ev, world_time=lw.world_time)
-        return rt.public_summary(full_result, revision=_get_session_rec().revision)
+        try:
+            full_result = await rt.dispatch_committed_event_async(db, cid, wid, ev, world_time=lw.world_time)
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            trace_store.pin(
+                tid,
+                "governance_dispatch",
+                status="warning" if full_result.get("proposals_rejected") else "ok",
+                duration_ms=dur_ms,
+                detail={
+                    "mode": full_result.get("mode"),
+                    "enqueued": full_result.get("enqueued"),
+                    "selected": full_result.get("selected"),
+                    "deferred": full_result.get("deferred"),
+                    "proposals_committed": full_result.get("proposals_committed"),
+                    "domain_proposals_committed": full_result.get("domain_proposals_committed"),
+                    "actor_proposals_committed": full_result.get("actor_proposals_committed"),
+                    "proposals_rejected": full_result.get("proposals_rejected"),
+                    "rejected": full_result.get("rejected"),
+                    "shadow_logged": full_result.get("shadow_logged"),
+                    "actor_decisions": full_result.get("actor_decisions"),
+                    "projected": full_result.get("projected"),
+                    "revision": full_result.get("revision"),
+                },
+            )
+            trace_store.finish_trace(tid, status="ok", metadata={"revision": full_result.get("revision")})
+            return rt.public_summary(full_result, revision=_get_session_rec().revision)
+        except Exception as exc:
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            trace_store.pin(
+                tid,
+                "governance_dispatch",
+                status="failed",
+                duration_ms=dur_ms,
+                reason=f"{type(exc).__name__}: {exc}",
+            )
+            trace_store.finish_trace(tid, status="failed", error=f"{type(exc).__name__}: {exc}")
+            raise
 
     # ── Sessions / Campaign & World Identity (DND-002) ───────────────────────
 
@@ -2069,12 +2126,12 @@ def build_v2_router(
 
     @router.get("/kg/stats")
     async def kg_stats(request: Request):
-        _check_invite_token(request)
+        _check_diagnostics_access(request)
         return get_kg_stats(memory_hub.graph_path)
 
     @router.get("/kg/view", response_class=HTMLResponse)
     async def kg_view(request: Request, scope: str = "overview", limit: int = 300, q: str = ""):
-        _check_invite_token(request)
+        _check_diagnostics_access(request)
         return HTMLResponse(render_kg_pyvis_html(memory_hub.graph_path, scope=scope, limit=limit, query=q))
 
     @router.get("/memory/status")
@@ -2123,7 +2180,7 @@ def build_v2_router(
         import sqlite3
         import httpx
 
-        _check_invite_token(request)
+        _check_diagnostics_access(request)
         rs = _get_ruleset()
         notes = load_director_notes(db)
         _, current_loc = _load_player()
@@ -3378,5 +3435,225 @@ def build_v2_router(
         save_switches(db, cid, wid, switches, commit=True)
         rt = NoesisGovernanceRuntime(switches=switches)
         return rt.status_report(db, cid, wid)
+
+    # ── Hidden Diagnostics Analytics & Trace Timeline (invite-token guarded) ──
+
+    @router.get("/diagnostics/analytics")
+    async def diagnostics_analytics(request: Request, limit: int = 60, window: str = "7d", bucket: str = "hour"):
+        from core.diagnostics import resolve_diagnostics_db_path, trace_store
+        from core.governance.gateway import load_outbox, load_receipts
+        from core.governance.integration import NoesisGovernanceRuntime, load_switches
+        from core.governance.scheduler import load_jobs
+
+        _check_diagnostics_access(request)
+        cid, wid = _active_ids()
+        get_calls = getattr(llm_router, "get_call_log", None)
+        mem_calls = list(get_calls()) if callable(get_calls) else []
+        persisted_calls = trace_store.load_persisted_llm_calls(limit=60)
+        calls_out = persisted_calls if persisted_calls else list(reversed(mem_calls[-60:]))
+        receipts = load_receipts(db, cid, wid)
+        outbox = load_outbox(db, cid, wid)
+        jobs = load_jobs(db, cid, wid)
+        switches = load_switches(db, cid, wid)
+        rt = NoesisGovernanceRuntime(switches=switches)
+        return {
+            "ok": True,
+            "campaign_id": cid,
+            "world_id": wid,
+            "diagnostics_db": str(resolve_diagnostics_db_path()),
+            "analytics": trace_store.analytics_snapshot(mem_calls, window=window, bucket=bucket),
+            "traces": trace_store.list_traces(limit=limit),
+            "llm_calls": calls_out,
+            "llm_status": llm_router.status(),
+            "governance": {
+                **rt.status_report(db, cid, wid),
+                "receipts_total": len(receipts),
+                "receipts_committed": sum(1 for r in receipts.values() if r.status == "committed"),
+                "receipts_rejected": sum(1 for r in receipts.values() if r.status in ("rejected", "stale", "conflict", "failed")),
+                "outbox_pending": sum(1 for e in outbox if e.status == "pending"),
+                "outbox_failed": sum(1 for e in outbox if e.status == "failed"),
+                "outbox_projected": sum(1 for e in outbox if e.status == "projected"),
+                "jobs_deferred": sum(1 for j in jobs if j.status == "deferred"),
+                "jobs_shadow": sum(1 for j in jobs if j.status == "shadow_logged"),
+                "recent_rejections": [
+                    {
+                        "proposal_id": r.proposal_id,
+                        "role": r.role,
+                        "command": r.command,
+                        "status": r.status,
+                        "reason": r.reason,
+                    }
+                    for r in list(receipts.values())[-12:]
+                    if r.status != "committed"
+                ],
+            },
+        }
+
+    @router.post("/diagnostics/clear")
+    async def diagnostics_clear(request: Request):
+        from core.diagnostics import trace_store
+
+        _check_diagnostics_access(request)
+        cleared = trace_store.clear()
+        return {"cleared": cleared}
+
+    @router.get("/diagnostics/system")
+    async def diagnostics_system(request: Request):
+        """Full read-only diagnostics snapshot: DBs, KG stats, runtime, services, API routes, agents."""
+        import asyncio
+        import os
+        import platform
+        import sqlite3
+        import sys
+        import httpx
+
+        from core.database import resolve_database_url
+        from core.diagnostics import resolve_diagnostics_db_path
+        from core.governance.cognition import load_cognition_profiles
+        from core.governance.gateway import load_outbox, load_receipts
+        from core.governance.integration import load_switches
+        from core.governance.requests import load_requests
+        from core.governance.scheduler import load_jobs
+
+        _check_diagnostics_access(request)
+        cid, wid = _active_ids()
+        rec = _get_session_rec()
+        switches = load_switches(db, cid, wid)
+
+        def _sqlite_info(path_str: str, tables: list[str]) -> dict[str, Any]:
+            from pathlib import Path
+
+            p = Path(path_str)
+            info: dict[str, Any] = {
+                "path": str(p),
+                "exists": p.exists(),
+                "size_mb": round(p.stat().st_size / 1e6, 3) if p.exists() else 0.0,
+                "journal_mode": "unknown",
+                "tables": {},
+            }
+            if not p.exists():
+                return info
+            try:
+                conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.5)
+                try:
+                    info["journal_mode"] = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+                    for tbl in tables:
+                        try:
+                            info["tables"][tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                        except Exception:
+                            info["tables"][tbl] = None
+                finally:
+                    conn.close()
+            except Exception as exc:
+                info["error"] = f"{type(exc).__name__}: {exc}"
+            return info
+
+        db_url = resolve_database_url()
+        state_db_path = db_url.replace("sqlite:///", "") if db_url.startswith("sqlite:///") else db_url
+        diag_db_path = str(resolve_diagnostics_db_path())
+        kgk_db_path = str(memory_hub.kgk_db_path)
+
+        state_info = _sqlite_info(state_db_path, ["campaign_state", "conversation_log"])
+        kgk_info = _sqlite_info(kgk_db_path, ["entities", "statements", "events"])
+        diag_info = _sqlite_info(diag_db_path, ["diagnostic_traces", "diagnostic_llm_calls"])
+
+        async def _probe(url: str) -> dict[str, Any]:
+            try:
+                async with httpx.AsyncClient(timeout=1.0) as client:
+                    resp = await client.get(url)
+                    return {"url": url, "ok": resp.status_code < 500, "status": resp.status_code}
+            except Exception as exc:
+                return {"url": url, "ok": False, "error": type(exc).__name__}
+
+        qdrant_url = os.getenv("QDRANT_URL", "http://127.0.0.1:6335").rstrip("/")
+        dec_url = os.getenv("DECIDE_URL", "http://127.0.0.1:8090").rstrip("/")
+        emb_url = os.getenv("EMBED_URL", "http://127.0.0.1:8801/v1").rstrip("/")
+        rrk_url = os.getenv("RERANK_URL", "http://127.0.0.1:8804/v1").rstrip("/")
+        dec_s, emb_s, rrk_s, qdr_s = await asyncio.gather(
+            _probe(f"{dec_url}/health"),
+            _probe(f"{emb_url}/models"),
+            _probe(f"{rrk_url}/models"),
+            _probe(f"{qdrant_url}/collections"),
+        )
+
+        receipts = list(load_receipts(db, cid, wid).values())
+        outbox = load_outbox(db, cid, wid)
+        jobs = load_jobs(db, cid, wid)
+        reqs = load_requests(db, cid, wid)
+        profiles = load_cognition_profiles(db, cid, wid)
+        lw = load_living_world(db, cid, wid)
+
+        api_routes = []
+        for rt_obj in router.routes:
+            path = getattr(rt_obj, "path", "")
+            methods = sorted(m for m in (getattr(rt_obj, "methods", None) or set()) if m not in ("HEAD", "OPTIONS"))
+            if path and methods:
+                api_routes.append({"methods": methods, "path": f"/api/v2{path}", "name": getattr(rt_obj, "name", "")})
+        api_routes.sort(key=lambda r: r["path"])
+
+        kg_stats = {}
+        try:
+            kg_stats = get_kg_stats(memory_hub.graph_path)
+        except Exception as exc:
+            kg_stats = {"error": str(exc)}
+
+        return {
+            "ok": True,
+            "runtime": {
+                "python": sys.version.split()[0],
+                "platform": platform.platform(),
+                "pid": os.getpid(),
+                "campaign_id": cid,
+                "world_id": wid,
+                "revision": rec.revision,
+                "branch_generation": rec.branch_generation,
+                "world_time": lw.world_time,
+                "ruleset": _get_ruleset().id,
+                "clocks_count": len(_load_scoped_clocks()),
+                "lore_count": len(load_lore_entries(db)),
+                "npc_count": len(lw.npc_actors),
+                "faction_count": len(lw.faction_states),
+                "quest_count": len(lw.quest_records),
+                "route_count": len(api_routes),
+                "llm_status": llm_router.status(),
+            },
+            "services": {
+                "decision": dec_s,
+                "embeddings": emb_s,
+                "reranker": rrk_s,
+                "qdrant": qdr_s,
+            },
+            "databases": {
+                "state_db": state_info,
+                "kgk_db": {
+                    **kgk_info,
+                    "graph_json_mb": round(memory_hub.graph_path.stat().st_size / 1e6, 3) if memory_hub.graph_path.exists() else 0.0,
+                    "collection": memory_hub.collection_name,
+                },
+                "diagnostics_db": diag_info,
+            },
+            "kg_stats": kg_stats,
+            "agents": {
+                "switches": switches.model_dump(),
+                "receipts": [r.model_dump() for r in receipts[-40:]][::-1],
+                "outbox": [e.model_dump() for e in outbox[-40:]][::-1],
+                "jobs": [j.model_dump(exclude={"event_snapshot"}) for j in jobs[-40:]][::-1],
+                "requests": [rq.model_dump() for rq in reqs[-30:]][::-1],
+                "actors": [
+                    {
+                        "actor_id": p.actor_id,
+                        "kind": p.kind,
+                        "tier": p.tier,
+                        "goals": p.active_goals,
+                        "belief_count": len(p.beliefs.claims),
+                        "current_beliefs": sum(1 for c in p.beliefs.claims if c.is_current),
+                        "dispositions": p.dispositions,
+                        "needs": p.needs,
+                    }
+                    for p in profiles.values()
+                ],
+            },
+            "api_routes": api_routes,
+        }
 
     return router

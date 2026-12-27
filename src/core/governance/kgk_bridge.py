@@ -39,6 +39,30 @@ class ProjectionRecord:
     superseded_by: str | None = None
 
 
+def _infer_projection_semantics(entry: ProjectionOutboxEntry) -> tuple[str, str, str]:
+    """Map governance outbox events to real domain node types and semantic relationship verbs.
+
+    Returns ``(subject_type, relation_label, object_type)``. ``Entity`` is only used
+    as a true last-resort fallback for genuinely unknown event kinds.
+    """
+    kind = entry.event_kind
+    if kind == "propose_quest":
+        return "Quest", "triggered_by", "Event"
+    if kind == "transition_quest":
+        return "Quest", entry.predicate if entry.predicate else "status_changed", "Event"
+    if kind in ("propose_operation", "advance_operation"):
+        return "Faction", "launched_operation", "Operation"
+    if kind == "bootstrap_character":
+        return "NPC", "instance_of", "Archetype"
+    if kind == "bootstrap_creature":
+        return "Creature", "instance_of", "Monster"
+    if kind == "propose_actor_action":
+        return "NPC", "pursued_action", "Action"
+    if kind == "supersede_assertion":
+        return "Statement", "supersedes", "Statement"
+    return "Entity", entry.predicate or "related_to", "Entity"
+
+
 class KGKCapabilityBridge:
     """Scoped read/write facade over KGK namespaces. Never exposes bare kernel."""
 
@@ -126,12 +150,13 @@ class KGKCapabilityBridge:
                             ),
                             actor="noesis-governance-outbox",
                         )
+                    subj_type, rel_label, obj_type = _infer_projection_semantics(entry)
                     scoped_handle = kernel.scope(entry.target_namespace, actor="noesis-governance-outbox")
                     scoped_handle.ingest(
                         StatementCreate(
-                            subject=EntityCreate(label=entry.subject_key, type="Entity", namespace=entry.target_namespace),
-                            relation=RelationCreate(label=entry.predicate, namespace=entry.target_namespace),
-                            object=EntityCreate(label=entry.object_key, type="Entity", namespace=entry.target_namespace),
+                            subject=EntityCreate(label=entry.subject_key, type=subj_type, namespace=entry.target_namespace),
+                            relation=RelationCreate(label=rel_label, namespace=entry.target_namespace),
+                            object=EntityCreate(label=entry.object_key, type=obj_type, namespace=entry.target_namespace),
                             provenance=ProvenanceRecord(
                                 source="noesis_governance",
                                 source_id=entry.outbox_id,
@@ -147,6 +172,12 @@ class KGKCapabilityBridge:
                             properties=dict(entry.payload),
                         )
                     )
+                    save_nx = getattr(self._memory_scope, "save_networkx_graph", None)
+                    if callable(save_nx):
+                        try:
+                            save_nx()
+                        except Exception:
+                            pass
                 except Exception as exc:
                     return False, f"kgk_project_failed:{exc}"
 
