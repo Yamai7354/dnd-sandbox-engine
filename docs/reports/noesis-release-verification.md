@@ -110,6 +110,23 @@ $env:CLOUDFLARE_TUNNEL_ENABLED = "false"
 - **Live store integrity (SHA-256 after F2):** All 5 live store files **byte-identical**.
 - **Note:** Initial F2 browser run also recorded 4 Minor non-blocking items (custom world offline fixture JSON string, raw catalog ID label in creator, prologue button fold position at `1280×800`, and duplicated `/api/v2/api/v2/` display prefix in diagnostics route table); left deferred per F2 blocker-only scope.
 
-## 7. Next Action
+## 7. Final F2 Pure Real-UI Verification (No pytest, No Direct API Calls)
 
-F2 is complete and committed. Stopped before **F3** (release packaging & owner decision) awaiting authorization.
+- **Date:** 2026-12-28 | **Server:** Isolated `http://127.0.0.1:8012` (`E:\ai\dnd\.pytest_f2_journey`, offline deterministic fixture, `0` external calls; stopped and deleted after run).
+- **Console / HTTP errors:** **`0` console errors**, **`0` HTTP 4xx/5xx errors** (1 transient client-cancelled `GET /api/v2/scene/objects` `net::ERR_ABORTED` on rapid tab navigation after equipping).
+- **Blocking issues:** **None.**
+
+| Real-UI Journey | Observed Outcome |
+| --- | --- |
+| 1. Stoneglass complete quest (`Rowan Vale`) | Spoke Mara Kell (`18:05`) → examined Shipping ledger (`18:10`) → traveled Lantern Market (`18:40`) → bought `Tideforged Cutlass` (`45g`, `60g -> 15g`, stock `2 -> 1`) → equipped `[main_hand]` in Hero drawer → traveled Tidewatch Pier (`19:45`) → distracted Brinecrawler (`d20 18 + 2 = 20` on attempt 3) → examined Broken signal mechanism (`19:56`) → returned Harbor → Presented evidence (`20:31`): **`+25 gold` (`40g` total), `+80 XP`, `The Missing Ships (resolved)`, `Harbor Guild friendly (+3)`**. |
+| 2. Combat alternative (`Combat Rowan`) | Traveled Tidewatch Pier (`18:30`) → Round 1 miss (`d20 2 + 3 = 5 vs AC 12`) → Round 2 hit `5 dmg` (`8/13 HP`), retaliated `-4 HP` (`20/24`) → Round 3 crit (`d20 20 + 3 = 23`), `11 dmg` (**`0/13 HP`, `+55 XP`**, Broken signal mechanism revealed). |
+| 3. Dying Kingdom resume & switch-back (`Aldric Vance`) | Spoke Captain Brenna (`18:05`) → Menu → My worlds → reloaded Aldric Vance (`King's Ford`, `18:05`, `60g` persisted) → switched back to Rowan Vale (`Stoneglass Harbor`, `40g`, `20:31`, `XP 80`, `Tideforged Cutlass [main_hand]`, `The Missing Ships (resolved)`, `Harbor Guild +3` intact, zero bleed). |
+| 4. Constrained custom world (`Kaelen` / `Saltmire`) | Dark fantasy → excluded `magic_tradition` (`rev 5`, **`dark fantasy none magic`**) → hero choices had no wizard/mage professions → entered `Watch Hamlet` as Lv 1 Elf Scout → spoke Warden Tessa (`18:05`) → traveled `Mill Pond` (`18:35`, `Broker Vance`, `Ridge Stalker`) → Menu → My worlds → reloaded (`Mill Pond`, `18/18 HP`, `18:35`, `60g` persisted). |
+| 5. Diagnostics causal & recovery (`?diagnostics=1`) | Scoped to `drf-a6439584e2` (`r13 / b0`, `t=35m`): `38` traces, `0` LLM/truncated/failed calls, `Outbox 0 pending / 0 failed` (`5/5 projected`), `Postcommit queue: 4 completed, 0 pending/failed/blocked`, **`Causal event distribution: 13 delivered, 0 pending/shadow/suppressed`**, `3` cognition profiles (`ACT-A6F2309D6C`, `ACT-25F4804304`, `CR-825f0089f377f5e50ed9`). |
+
+- **Live store integrity (SHA-256 after real-UI run):** All 5 live store files **byte-identical**.
+- **Screenshots captured:** `step_39_shot_1_hero_after_quest.png`, `step_43.png`, `step_47_shot_1_my_worlds_list.png`, `step_49_shot_1_rowan_vale_switched_back_hero.png`, `step_65.png`, `step_69_shot_1_diag_overview_trends.png`, `step_71_shot_1_diag_agents_governance.png`, `step_71_shot_2_diag_traces_llm.png`, `step_78_shot_1_diag_execution_inspector.png`.
+
+## 8. Next Action
+
+F2 is fully verified via pure real-UI browser interactions with zero blockers. Stopped before **F3** awaiting owner authorization.
