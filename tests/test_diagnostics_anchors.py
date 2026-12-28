@@ -66,7 +66,8 @@ def test_diagnostics_analytics_endpoint_and_invite_guard(isolated_client, monkey
     # Gameplay action emits a governance trace anchor without leaking internals to the player
     w = client.post("/api/v2/world/wait", json={"minutes": 15, "action_id": "wait-diag-1"})
     assert w.status_code == 200
-    assert set(w.json()["governance"].keys()) == {"enabled", "mode", "revision"}
+    assert set(w.json()["governance"].keys()) == {"enabled", "mode", "revision", "postcommit_pending"}
+    assert isinstance(w.json()["governance"]["postcommit_pending"], bool)
 
     # Hidden analytics endpoint exposes full trace, anchors, and rollups
     diag = client.get("/api/v2/diagnostics/analytics")
