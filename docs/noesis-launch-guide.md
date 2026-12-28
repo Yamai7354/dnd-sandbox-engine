@@ -1,6 +1,7 @@
 # NOESIS — Launch Guide & Human Playtest Rubric (Offline RC)
 
-**Date:** 2026-12-28 | **Release status:** Offline Release Candidate (`b26abef` + F3 docs)
+**Date:** 2026-12-28 | **Release status:** Offline Release Candidate — **F3 Closed / Approved** (`702c5cd` + final F3 docs)
+**Offline RC meaning:** "Offline RC" means release verification ran against **offline deterministic inference doubles** (`0` live calls). It does **not** mean the standard `.\start.bat` launcher guarantees offline operation if `LLM_PROFILE=cloud` or external API keys are configured in `.env`.
 **Playable starters:** `The Open Road` (Stoneglass Harbor — primary RC) and `The Dying Kingdom` (King's Ford — secondary starter).
 **Previews (intentionally gated):** `The Lurking Dark`, `Blood and Iron`, `Courts and Daggers`, `The Long Wander`.
 **MSR:** Deferred future research project; not required to play NOESIS.
@@ -32,13 +33,16 @@ Stop the server before copying database files:
 
 Verify these `.env` keys locally (never share or commit `.env`):
 
-- `CLOUDFLARE_TUNNEL_ENABLED=false` (default local-only; set `true` only if intentionally exposing remotely with `DND_INVITE_TOKEN` set).
-- `DND_INVITE_TOKEN` (required for any remote/tunneled access; ignored on direct localhost when tunnel is disabled).
+- **Strictly local-only access:** set all three together:
+  - `DND_APP_HOST=127.0.0.1`
+  - `CLOUDFLARE_TUNNEL_ENABLED=false`
+  - `TAILSCALE_SERVE_ENABLED=false`
+- `DND_INVITE_TOKEN` (required for any remote/tunneled access; ignored on direct localhost when `CLOUDFLARE_TUNNEL_ENABLED=false`).
 - `LLM_PROFILE=cloud` (or `hybrid` to pair cloud LLM with shared local decision/embedding/rerank services at `:8090` / `:8801` / `:8804`).
 - `OPENROUTER_API_KEY` / `VOICE_MODEL` / `HELPER_MODEL` — only needed if enabling live narration.
 - `ELEVENLABS_API_KEY` — optional for speech TTS/STT.
 
-> **Cost & privacy notice:** Automated F0–F2 verification used deterministic offline doubles (`0` live calls). Live OpenRouter narration and remote friend exposure are **not run** in release verification and require explicit owner approval (provider billing varies by prompt/response tokens and turn frequency; remote access sends gameplay traffic over the configured tunnel).
+> **Cost & privacy notice:** Automated F0–F2 verification used offline deterministic inference doubles (`0` live calls). Live OpenRouter narration and remote friend play remain **unverified (`NOT RUN`)** and require explicit owner approval (provider billing varies by prompt/response tokens and turn frequency; remote access sends gameplay traffic over the configured tunnel/tailnet).
 
 ## 4. Known Issues (Non-Blocking for Offline RC)
 

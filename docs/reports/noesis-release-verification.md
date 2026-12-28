@@ -129,12 +129,12 @@ $env:CLOUDFLARE_TUNNEL_ENABLED = "false"
 
 ## 8. F3 — Offline Release Candidate Decision Record (`DND-089` / `DND-090`)
 
-- **Date:** 2026-12-28 | **Release status:** **`OFFLINE RC READY`** (awaiting owner decision on live narration / remote access).
-- **Code basis:**
-  - Backend logic verified unchanged since F1's **`170 passed, 0 failed, 0 skipped, 1 warning`** isolated rerun at `eea4f8f` (`716.49s` / `0:11:56`).
-  - F2 added only responsive CSS fixes (`client/src/reader.css`, `client/src/components/diagnostics.css`), rebuilt via `cd client; npm run build` (`✓ built in 298ms`, `1,756` modules) and verified in real browsers on both `390×844` mobile (`0/20` overflowing buttons) and `1280×800` desktop (`0` console errors, `0` HTTP `>=400`).
-  - Final pure real-UI F2 verification passed all 5 journeys (commit `b26abef`).
-- **Friend-facing launch package:** [noesis-launch-guide.md](../noesis-launch-guide.md) (quick start/continue, backup/restore, secret-free config checklist, known issues, preview status, human playtest rubric).
+- **Date:** 2026-12-28 | **Release status:** **`F3 APPROVED & CLOSED — OFFLINE RC`**.
+- **Offline RC definition:** "Offline RC" means verification used **offline deterministic inference doubles** (`0` live calls), not that the standard `start.bat` launcher guarantees offline operation when cloud API keys/profiles are configured.
+- **Local-only access configuration:** Set `DND_APP_HOST=127.0.0.1`, `CLOUDFLARE_TUNNEL_ENABLED=false`, and `TAILSCALE_SERVE_ENABLED=false`.
+- **Approved regression rerun waiver:** Owner approved waiving a post-F2 backend pytest rerun because backend runtime code is unchanged since F1's **`170 passed, 0 failed, 0 skipped, 1 warning`** isolated rerun at `eea4f8f` (`716.49s` / `0:11:56`). F2 changed CSS only (`client/src/reader.css`, `client/src/components/diagnostics.css`), rebuilt cleanly via `cd client; npm run build` (`✓ built in 298ms`, `1,756` modules), and browser-verified across `390×844` mobile (`0/20` overflowing buttons) and `1280×800` desktop (`0` console errors, `0` HTTP `>=400`). Final pure real-UI F2 verification passed all 5 journeys at `b26abef`.
+- **Unverified items (`NOT RUN`):** Live OpenRouter narration and remote friend play remain **unverified** and require separate owner authorization.
+- **Friend-facing launch package:** [noesis-launch-guide.md](../noesis-launch-guide.md) (quick start/continue, backup/restore, secret-free local-only config checklist, known issues, preview status, human playtest rubric).
 
 ### Ticket Reconciliation (`DND-086`–`DND-090`)
 
