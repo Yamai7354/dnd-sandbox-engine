@@ -2,6 +2,8 @@
 
 The visual projection is separate from canon: images never grant equipment, reveal hidden facts, mutate combat, or advance time. No image-generation API or model is called by this feature.
 
+**F3 status:** local artwork workshop and bundled starter assets are part of the frozen release; F2 browser checks verified scene artwork persisted across resume. Imported assets retain separate backup requirements; see [session persistence](session-persistence.md) and [launch guide](noesis-launch-guide.md). No new asset generation or provider integration is part of F4.
+
 ## Use the workshop
 
 1. Start or load a world and open **Artwork** in the game rail.

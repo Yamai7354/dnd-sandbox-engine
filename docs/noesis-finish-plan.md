@@ -1,6 +1,6 @@
 # NOESIS finish plan and MSR research handoff
 
-**Date:** 2026-12-28 | **Status:** Proposed execution baseline for owner approval. No implementation or release verification is claimed by this plan.
+**Date:** 2026-12-28 | **Status:** F0-F3 closed at `4b04195` (offline-verified RC; live play unverified). F4/F5 not started. [Release evidence](reports/noesis-release-verification.md) is authoritative for completed tests; remaining research scope and stop rules below are unchanged.
 
 ## 1. Destination and operating rules
 
@@ -104,12 +104,12 @@ Pre-register fixed inputs, seeds (101, 202, 303), 24-hour simulated horizon, exp
 
 ## 3. Evidence and progress discipline
 
-| Gate | Initial status | Main evidence destination |
+| Gate | Current status | Main evidence destination |
 |---|---|---|
-| F0 | Open | Checkpoint record in final release report |
-| F1 | Open; focused regressions/build previously passed | `docs/reports/noesis-release-verification.md` (to create) |
-| F2 | Open; real browser journey not verified in latest passes | Same report; DND-086/087 and creator acceptance |
-| F3 | Open | Same report; DND-089/090; launch guide |
+| F0 | Complete | [Checkpoint report](reports/noesis-f0-checkpoint.md), `b1c0a9b` |
+| F1 | Complete; 170/170 | [Release verification](reports/noesis-release-verification.md), `eea4f8f` tested, `560f794` report |
+| F2 | Complete; CSS fixes, targeted tests and real-UI journeys | Same report; `8df43b0`, `b26abef` |
+| F3 | Closed; offline RC, approved full-rerun waiver after CSS-only changes | Same report, [launch guide](noesis-launch-guide.md), `4b04195` |
 | F4 | Open; three-hour pilot completed, no superiority demonstrated | `docs/reports/noesis-msr-experiments.md` (to create) |
 | F5 | Open; existing MSR specification preserved | `docs/msr/` research handoff index (to create) |
 

@@ -1,4 +1,4 @@
-# NOESIS launch flow — first vertical slice
+# NOESIS launch flow - frozen release candidate
 
 ## Player flow
 
@@ -21,8 +21,8 @@ The Stoneglass blueprint adapts the existing deterministic Genesis pipeline to a
 
 - Isolated test: tests/test_starter_navigation.py — start, retry, unknown resume, discovery, two worlds with separate inventory, and menu state.
 - Existing production Vite build includes the seven illustrations and local fonts.
-- Live model streaming and browser/mobile visual QA are separate opt-in checks.
-- Remaining work: full character creation flow, tangible KG-backed entities/encounters, remaining four starter blueprints, portable starter identity in save exports, visual map, and deeper theme-specific art. The current server still has one globally active world context; concurrent sessions from different players are not supported by this menu.
+- F2 completed desktop/mobile viewport checks using the isolated deterministic runtime. Both available starters were launched and resumed, and the Stoneglass quest completed with persisted consequences. See [release verification](reports/noesis-release-verification.md). Live model streaming and remote play remain separate opt-in checks.
+- Guided creation, hero selection, map, nearby interactions and starter identity in v2 snapshots are implemented. Arbitrary KG-to-interactable compilation, remaining four starter blueprints and deeper bespoke art are deferred. The current server still has one globally active world context; concurrent sessions from different players are not supported by this menu. See [session persistence](session-persistence.md) for resume vs snapshot restore.
 
 ## World creation and launch integration
 
@@ -32,7 +32,9 @@ flowchart TD
     M --> D["Guided or freeform creator"]
     S --> B["Starter-specific blueprint"]
     D --> C["Creation draft + explicit fantasy constraints"]
-    C --> B
+    C --> A["Review blueprint and store exact hash"]
+    A --> H2["World-aware hero options and validation"]
+    H2 --> V
     B --> V["Compiler validates references"]
     V --> H["World-aware hero and equipment"]
     H --> DB[("Isolated scoped runtime")]
@@ -41,4 +43,4 @@ flowchart TD
     R --> DB
 ```
 
-See [P11-P16 integration remediation](reports/p11-p16-integration-remediation.md) for acceptance fixes, including exclusions and second starter identity.
+See [guided world creation](guided-world-creation.md) for the mounted draft-review-launch protocol, [P11-P16 integration remediation](reports/p11-p16-integration-remediation.md) for historical acceptance fixes, and [launch guide](noesis-launch-guide.md) for the frozen RC.

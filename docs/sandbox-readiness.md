@@ -1,6 +1,7 @@
 # Sandbox Readiness & Game Direction
 
 **Historical assessment:** the table and proposed loop below predate P0-P16.
+F3 is closed at `4b04195`; the [release atlas](release-architecture-atlas.md) and [release report](reports/noesis-release-verification.md) supersede this readiness assessment. Do not reopen target milestones on the basis of this historical document.
 Do not use them to determine current implementation status. The current
 system map is [architecture](architecture.md), action execution is
 [player actions](player-action-resolution.md), and the actual living-world

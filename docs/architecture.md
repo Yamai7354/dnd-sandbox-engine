@@ -1,7 +1,8 @@
 # System Architecture (v2)
 
-Current runtime architecture, reviewed 2026-12-28 after P11-P16 integration
-remediation. Solid edges show wired control or data paths; dashed edges show
+Current runtime architecture, reviewed 2026-12-28 at frozen F3 checkpoint
+`4b04195`. See the [release architecture atlas](release-architecture-atlas.md)
+for cross-system maps and evidence boundaries. Solid edges show wired control or data paths; dashed edges show
 optional or observational paths. This is a turn-driven environment, not a
 wall-clock simulation.
 
@@ -13,7 +14,7 @@ flowchart TB
     UI --> API["FastAPI v2 :8001"]
     API --> AR["Explicit action resolution"]
     API --> GEN["Guided/freeform world creator and starter launch"]
-    GEN --> COMP["Blueprint compiler + scoped initialization"]
+    GEN --> COMP["Hash-bound reviewed blueprint or authored starter + scoped initialization"]
     AR --> MEC["Shared scene and travel executors"]
     AR --> TURN["DM pipeline: checks, recall, narration"]
     API --> MEC
@@ -27,7 +28,7 @@ flowchart TB
     TICK --> CAUSE["Causal event ledger: actual facts and neutral pulses"]
     CAUSE --> DB
     COMP --> DB
-    DB --> QJ["Durable postcommit jobs"]
+    DB --> QJ["Atomically staged durable postcommit jobs"]
     QJ --> DIST["Situated causal event distribution"]
     DIST --> GOV["Governance: cognition, one scheduler batch, domain proposals"]
     GOV --> GW["Typed transaction gateway"]
@@ -41,7 +42,7 @@ flowchart TB
     KG --> CTX
     API -.-> OBS["Architecture traces / diagnostics.db"]
     GOV -.-> OBS
-    OBS --> DIAG["Hidden Architecture / Ecology inspectors"]
+    OBS --> DIAG["Hidden Architecture / Ecology / Execution inspectors"]
     API -.-> SPEECH["Optional ElevenLabs speech"]
 ```
 
@@ -76,8 +77,9 @@ sequenceDiagram
     A-->>U: Provisional tokens
     A->>A: Stage damage, story clocks, elapsed tick (non-OOC)
     A->>S: Atomic turn record, world state, revision and pending jobs
-    A->>M: Episode admission and projection after commit
-    A->>G: Committed-event dispatch
+    A->>M: Drain admission and dependent memory projection if staged
+    A->>G: Independently staged governance job; causal evidence and bounded batch
+    A->>G: Dependent KG outbox projection
     A-->>U: done (final revision and projection status)
 ```
 
@@ -102,7 +104,7 @@ rejected. In a local scene, narration cannot set authoritative location.
 
 Named snapshots/undo preserve scoped gameplay state and cognition according to
 the session-store contract. Postcommit work is queued atomically and recoverable via scoped retries; derived projections still do not form an atomic cross-database transaction. See [durable execution](postcommit-runtime.md). Do not consider diagnostics
-coverage proof of applied mechanics.
+coverage proof of applied mechanics. See [session persistence](session-persistence.md) for resume vs restore and [content ownership](content-authoring.md) for catalog and author authority boundaries.
 
 ## Runtime services
 
@@ -117,6 +119,6 @@ coverage proof of applied mechanics.
 | ElevenLabs | Optional, SPEECH_ENABLED |
 | MAR / KGK | Existing local dependencies; no changes to sibling repositories |
 
-No live inference or public-device test is implied by these diagrams.
+F2 verified desktop and mobile viewport gameplay with deterministic inference substitutes; no live inference or remote-device test is implied by these diagrams.
 See [diagnostics](diagnostics-and-analytics.md) for observed execution and
 [reports](reports/) for phased evidence, remediation and remaining gaps.

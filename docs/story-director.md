@@ -3,7 +3,31 @@
 Implementation: `src/core/story_director.py`, `src/api/v2_routes.py`,
 `src/core/dm_pipeline_v2.py` and `src/core/memory/hub.py`.
 
-## Genesis and evolution
+**F3 checkpoint update:** the Director notebook is a private narrative-planning layer, not the current whole-world simulator. The earlier helper-flow description below is retained as historical behavior; it does not override current scoped world ownership or action execution. See [guided creation](guided-world-creation.md), [living world](living-world-runtime.md) and [causal event distribution](causal-event-distribution.md).
+
+## Current Director boundary
+
+```mermaid
+flowchart LR
+    Blueprint[Compiled or legacy world context] --> Notes[Private Director notes]
+    State[(Canonical living world and player state)] --> Recall[Scoped recall and visible facts]
+    KG[(Scoped KG evidence)] --> Recall
+    Notes --> Context[Private narrative context]
+    Recall --> Context
+    Context --> Narrator[DM planning and narration]
+    Narrator --> Turn[Validated turn commit]
+    Turn --> Tick[Supported time and mechanics]
+    Tick --> State
+    State --> Events[Committed causal ledger]
+    Events --> Story[Governed story and quest proposals]
+    Story --> Gateway[Typed gateway]
+    Gateway --> State
+    Narrator --> Notes
+```
+
+The Director can steer narration, track plans and reflect; autonomous actor/quest consequences use the shared living world and governed gateway. The narrative notebook is not player-safe and prose cannot freely invent canonical changes. F2 offline verification and the small causal pilot do not prove long-term coherent emergent plot generation.
+
+## Historical helper flow: genesis and evolution
 
 ```mermaid
 flowchart TD
@@ -56,13 +80,10 @@ flowchart TD
 - Admission happens after planning, so the latest turn is provided directly
   as text rather than via its newly stored episode.
 
-## Boundaries
+## Historical boundaries (before living-world governance)
 
-This is **turn-driven**, not wall-clock autonomous. NPCs have generated
-descriptors and can receive distinct speaking-vibe prompts, but no per-NPC
-goal execution loop is wired. Quest status and NPC locations are not
-systematically transitioned after every turn. A planned consequence is
-currently narration steering, not a validated general world-state mutation.
+This earlier Director-only implementation was **turn-driven**, not wall-clock autonomous. NPCs had generated
+descriptors and could receive distinct speaking-vibe prompts, but did not itself own a per-NPC goal loop. Current NPC/faction authority is documented in the living-world guide above. A planned consequence is narration steering, not a validated general world-state mutation.
 The notebook is prompt-private, not inherently player-safe: debug endpoints
 may expose it or graph secrets. See [sandbox readiness](sandbox-readiness.md).
 

@@ -2,7 +2,7 @@
 
 **Status:** DEFERRED — independent research project; source audit completed 2026-12-27. No MSR implementation authorized until NOESIS is finished and the owner restarts it.
 
-The [NOESIS finish plan](../noesis-finish-plan.md) proposes a bounded offline research pass on the existing game after its release decision, with results to inform this design. It does not authorize runtime extraction, MSR implementation or NOESIS integration.
+The [NOESIS finish plan](../noesis-finish-plan.md) specifies a bounded offline research pass on the existing game after its release decision, with results to inform this design. NOESIS F3 closed at `4b04195`; see the [frozen release atlas](../release-architecture-atlas.md) for the source architecture and evidence index. F4 has not started. This does not authorize runtime extraction, MSR implementation or NOESIS integration.
 
 MSR gives agents a bounded artificial environment to inhabit. Its primary purpose is to compile and enforce executable environmental laws, resolve actions, advance simulation time and record authoritative consequences. It is not a game, cognition engine, graph database, or agent orchestrator.
 

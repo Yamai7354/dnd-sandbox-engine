@@ -1,6 +1,6 @@
 # Diagnostics, Trace Anchors, and Realtime Analytics
 
-Noesis keeps observability strictly separate from canonical gameplay state so players never see internal agent diagnostics, errors, or prompt details—while the developer can inspect every turn, cut-off, failure, and governance decision end to end.
+NOESIS stores diagnostic observations separately from canonical gameplay. Player responses are projected separately; diagnostic traces may contain private information and should not be treated as public gameplay data. The inspector records instrumented paths, not every possible runtime action.
 
 ## Accessing the Hidden Diagnostics Page
 
@@ -8,7 +8,7 @@ Navigate directly to either URL while the server is running (not linked in the p
 - `http://localhost:8001/?diagnostics=1`
 - `http://localhost:8001/#diagnostics`
 
-When `DND_INVITE_TOKEN` is configured, both the UI and API endpoints require the matching `X-DND-Token` header.
+The diagnostic route guard accepts direct loopback without forwarding headers and otherwise delegates to the configured invite-token check. The UI route is not a security boundary by itself. Keep diagnostics local; see [launch configuration](noesis-launch-guide.md) for loopback/tunnel settings.
 
 ## End-to-End Diagnostic Anchor Pipeline
 
@@ -21,12 +21,16 @@ flowchart LR
     Resolve -->|"Narrative"| LLM["ModelRouter (generate_text / stream)"]
     LLM -->|"finish_reason, tokens, ttft_ms"| Store["DiagnosticTraceStore"]
     Route -->|"canonical commit"| GameDB["dnd_state.db"]
-    Route --> Gov["NoesisGovernanceRuntime"]
+    GameDB --> Jobs["Durable postcommit jobs"]
+    Jobs --> Causal["Situated causal distribution"]
+    Causal --> Gov["NoesisGovernanceRuntime"]
     Gov --> Sched["BoundedEventDispatcher"]
     Sched --> Agents["Domain agents & actors via MAR"]
     Agents --> GW["WorldTransactionGateway"]
     GW --> Outbox["governance_outbox"]
-    Outbox -.->|"idempotent async replay"| KGK["kgk.db"]
+    Outbox -.->|"dependent projection / scoped retry"| KGK["kgk.db"]
+    Jobs -.->|"job attempts and status"| Store
+    Causal -.->|"delivery and recipients"| Store
     Gov -.->|"governance_dispatch anchor"| Store
     Store --> DiagDB["data/diagnostics.db (WAL)"]
     Resolve -.->|"action_resolution checkpoint"| Store
@@ -53,9 +57,9 @@ flowchart TD
 ```
 
 Why separate `data/diagnostics.db` from `dnd_state.db`:
-- **No lock contention:** diagnostic writes never block turn commits or rolls.
+- **Separate SQLite file:** avoids sharing the canonical DB's write lock; instrumentation still has synchronous costs and potential failures.
 - **Clean saves:** campaign exports/resets never include debug traces or prompt previews.
-- **Fault isolation:** deleting or locking `diagnostics.db` never affects gameplay or `kgk.db`.
+- **Storage separation:** diagnostic observations are not authoritative. Do not assume a diagnostic exception or deleting live files is operationally harmless.
 - **Simple retention:** bounded automatically to the latest `1,000` traces and `2,000` LLM calls.
 
 Override the path with `DND_DIAGNOSTICS_DB` (used by isolated tests to stay in `tmp_path`).
@@ -64,15 +68,37 @@ Override the path with `DND_DIAGNOSTICS_DB` (used by isolated tests to stay in `
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/api/v2/diagnostics` | `X-DND-Token` (if set) | Service health, KGK stats, and LLM routing snapshot |
+| `GET` | `/api/v2/diagnostics` | Diagnostic access guard | Service health, KGK stats, and LLM routing snapshot |
 | `GET` | `/api/v2/diagnostics/analytics` | `X-DND-Token` (if set) | Query params: `limit=60`, `window=24h\|7d\|30d\|all`, `bucket=hour\|day`. Returns `analytics` (including `time_series`), `traces`, `llm_calls`, `governance`, and `diagnostics_db`. |
 | `POST` | `/api/v2/diagnostics/clear` | `X-DND-Token` (if set) | Clears in-memory and persisted trace/call tables inside `diagnostics.db`. |
+| `GET` | `/api/v2/diagnostics/system` | Diagnostic access guard | Read-only runtime, services, DBs, routes and agents snapshot |
+| `GET` | `/api/v2/diagnostics/architecture` | Diagnostic access guard | Scoped execution traces, audit findings, postcommit and causal ledger snapshots |
+| `POST` | `/api/v2/diagnostics/postcommit/retry` | Diagnostic access guard + scope/branch check and lock | Explicit continuation retry; not a clock advance |
 
 ## What Each Anchor Captures
 
 - **`llm_generate` / `llm_stream`:** `task_type`, `model`, `finish_reason` (`stop`, `length`, `error`), `truncated`, `max_tokens`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `ttft_ms`, `duration_ms`, `error_type`, `error`.
 - **`governance_dispatch`:** `mode`, `enqueued`, `selected`, `deferred`, `proposals_committed`, `domain_proposals_committed`, `actor_proposals_committed`, `proposals_rejected`, `rejected`, `shadow_logged`, `actor_decisions`, `projected`, `revision`, `duration_ms`, and exceptions.
-- **Player-facing scrubbing:** Gameplay routes (`POST /dm/turn/stream`, `/travel`, `/world/wait`, `/encounters/resolve`, `/scene/interact`) return **only** `{"enabled", "mode", "revision"}`—never internal diagnostics, errors, or actor intentions.
+- **Player-facing scrubbing:** the postcommit governance summary is allowlisted to `enabled`, `mode`, `revision` and boolean `postcommit_pending`. This is a summary within the gameplay response, not a claim that all routes return only those fields. Internal agent details belong to diagnostic views.
+
+## Current diagnostic navigation
+
+```mermaid
+flowchart TB
+    D[DiagnosticsPanel] --> O[Overview and Trends]
+    D --> W[World Observatory]
+    D --> C[Cognition Lab]
+    D --> K[Knowledge Graph and DBs]
+    D --> G[Agents and Governance]
+    D --> T[Traces and LLM Calls]
+    D --> R[Runtime and API]
+    D --> M[System Map]
+    D --> E[Execution Inspector]
+    E --> J[Postcommit queue and branch-scoped retry]
+    E --> L[Causal ledger and recipients]
+```
+
+F2 browser verification observed all nine tabs, responsive topbar wrapping, job counts and 13 delivered causal facts with no pending ones in the isolated custom world. This does not establish live inference quality or long-horizon emergence. The duplicated API prefix in the route table is documented as a cosmetic issue. See [release report](reports/noesis-release-verification.md).
 
 ## Architecture execution inspector
 

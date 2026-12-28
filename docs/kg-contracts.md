@@ -6,6 +6,8 @@ Canonical schema for the hub-and-spoke knowledge graph implemented in
 
 ## Topology (logical contract, not all runtime links)
 
+**F3 checkpoint note:** the logical catalog namespace below is the original graph contract. Current reference fantasy data also resides in a dedicated relational `catalog.db`; [content authoring](content-authoring.md) describes template/instance ownership. The [architecture atlas](release-architecture-atlas.md) and [durable postcommit runtime](postcommit-runtime.md) describe current canonical-vs-projection paths. A KG graph row does not by itself authorize a gameplay mutation.
+
 Shared reference data (`dnd:catalog`) stays separate from mutable world and
 campaign state (`dnd:world:*`, `dnd:campaign:*`), so spawning a monster or
 granting an item links to a catalog template without duplicating the full

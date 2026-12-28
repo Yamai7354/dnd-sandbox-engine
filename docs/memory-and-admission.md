@@ -3,15 +3,19 @@
 Implementation: `memory/three_state.py`, `memory/hub.py`,
 `story_director.py`, and the streaming turn route.
 
+**F3 checkpoint:** canonical turns stage admission and dependent projection jobs before committing; projection no longer depends on a single uninterrupted request succeeding. See [postcommit runtime](postcommit-runtime.md) for retry behavior and [session persistence](session-persistence.md) for snapshot limits.
+
 ```mermaid
 flowchart TD
     Turn["Completed narrated turn"] --> Chat[("chat_history<br/>all exchanges")]
-    Turn --> Gate{"Roll, director/clock update,<br/>consequential intent or local yes?"}
+    Turn --> Job["Persisted admission job when staged"]
+    Job --> Gate{"Roll, director/clock update,<br/>consequential intent or local yes?"}
     Gate -->|No| Short["No durable episode<br/>chat still persisted"]
     Gate -->|Yes| E["MemoryEpisode"]
-    E --> C["CONTENT<br/>world"]
-    E --> X["EXPERIENCE<br/>player"]
-    E --> P["PERSPECTIVE<br/>player"]
+    E --> ProjectionJob["Dependent projection job; stable episode ID"]
+    ProjectionJob --> C["CONTENT<br/>world"]
+    ProjectionJob --> X["EXPERIENCE<br/>player"]
+    ProjectionJob --> P["PERSPECTIVE<br/>player"]
     C & X & P --> KG[("KGK SQLite")]
     C & X & P --> Embed["Embedding client"]
     Embed --> Q[("Qdrant index if available")]

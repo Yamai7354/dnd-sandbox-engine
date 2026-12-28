@@ -1,6 +1,6 @@
 # Noesis — Agent Governance and Autonomous Intelligence
 
-Date: 2026-12-27. Status: P6–P10 (`DND-039`–`DND-062`) implemented offline with deterministic substitutes, switches, and isolated verification (`0` live inference calls). Opt-in live-model playtesting remains unexecuted pending cost approval.
+Date: 2026-12-27. Status: P6-P10 (`DND-039`-`DND-062`) implemented offline with deterministic substitutes, switches, and isolated verification (`0` live inference calls). Opt-in live-model playtesting remains unexecuted pending cost approval. **F3 closure update:** historical implementation handoff below is not an active backlog; follow the [finish plan](noesis-finish-plan.md). The frozen [release atlas](release-architecture-atlas.md) is the current integration map. See [content ownership](content-authoring.md) for authoring/switch boundaries.
 
 ## Goal and handoff
 

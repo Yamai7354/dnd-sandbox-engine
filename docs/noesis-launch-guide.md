@@ -26,7 +26,7 @@ Stop the server before copying database files:
 - **Per-campaign knowledge graph:** `data/campaigns/<campaign_id>/kgk.db` and `graph.json`
 - **Diagnostics observer log (optional):** `data/diagnostics.db`
 
-**Backup:** copy those files to a dated folder outside `E:\ai\dnd\`.
+**Backup:** copy those files to a dated folder outside `E:\ai\dnd\`. For a fuller recovery backup preserve the configured data directory (including imported artwork/asset records and all campaign directories), not merely the listed default paths. If using an external vector service, preserve or plan to rebuild its scoped indexes separately. Named in-game saves and exported bundles are useful snapshots, not complete infrastructure backups. See [session persistence](session-persistence.md).
 **Restore:** stop the server, replace the files from your backup copy, and restart `.\start.bat`.
 
 ## 3. Configuration Checklist (No Secrets)

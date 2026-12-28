@@ -7,7 +7,7 @@ presentation and narration, not inventing authoritative world state.
 
 ## Current integration update (2026-12-28)
 
-P11-P16 add fantasy constraints, guided creation drafts, world-aware heroes, authoring modes, ecology and template inheritance. The generator/launch fixes and acceptance evidence are documented in [P11-P16 remediation](reports/p11-p16-integration-remediation.md). The [living world runtime](living-world-runtime.md) is the actual integrated simulation path; the target architecture below remains a design history.
+P11-P16 add fantasy constraints, guided creation drafts, world-aware heroes, authoring modes, ecology and template inheritance. The generator/launch fixes and acceptance evidence are documented in [P11-P16 remediation](reports/p11-p16-integration-remediation.md). The actual mounted creation and review sequence is in [guided world creation](guided-world-creation.md); template and author authority are in [content ownership](content-authoring.md). The [living world runtime](living-world-runtime.md) is the actual integrated simulation path; the target architecture below remains a design history. The F3 release is frozen; broad historical generation and new universal mechanics are not release follow-up work.
 
 ## Historical baseline (P0-P3)
 
