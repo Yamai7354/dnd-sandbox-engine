@@ -186,16 +186,16 @@ An original, persistent narrative sandbox where free-form player decisions produ
 | [DND-083](DND-083.md) | Polish tangible inventory, shop and encounter interaction panels | P0 | DND-075, DND-076, DND-081 | In progress |
 | [DND-084](DND-084.md) | Add optional original ambient sound and restrained transitions | P1 | DND-081, DND-082 | In progress |
 | [DND-085](DND-085.md) | Verify accessible mobile and desktop game navigation | P0 | DND-082, DND-083, DND-084 | In progress |
-| [DND-086](DND-086.md) | Deliver isolated Stoneglass release-candidate gameplay run | P0 | DND-077, DND-080, DND-085 | In progress |
+| [DND-086](DND-086.md) | Deliver isolated Stoneglass release-candidate gameplay run | P0 | DND-077, DND-080, DND-085 | Done (offline RC) |
 
 ### P16 Starter Expansion and Friend-ready Release
 
 | Ticket | Title | Priority | Dependencies | Status |
 | --- | --- | --- | --- | --- |
-| [DND-087](DND-087.md) | Build reusable starter adventure registry and one additional fantasy starter | P1 | DND-067, DND-072, DND-086 | In progress |
-| [DND-088](DND-088.md) | Plan and progressively enable remaining starter adventures | P1 | DND-087 | In progress |
-| [DND-089](DND-089.md) | Run full release regressions and top-down verification | P0 | DND-086 | In progress |
-| [DND-090](DND-090.md) | Prepare friend-ready launch and opt-in live playtest | P0 | DND-089 | In progress |
+| [DND-087](DND-087.md) | Build reusable starter adventure registry and one additional fantasy starter | P1 | DND-067, DND-072, DND-086 | Done (offline RC) |
+| [DND-088](DND-088.md) | Plan and progressively enable remaining starter adventures | P1 | DND-087 | Deferred |
+| [DND-089](DND-089.md) | Run full release regressions and top-down verification | P0 | DND-086 | Done |
+| [DND-090](DND-090.md) | Prepare friend-ready launch and opt-in live playtest | P0 | DND-089 | Offline RC Ready |
 
 ## Phase exit gates
 

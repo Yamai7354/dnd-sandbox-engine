@@ -127,6 +127,31 @@ $env:CLOUDFLARE_TUNNEL_ENABLED = "false"
 - **Live store integrity (SHA-256 after real-UI run):** All 5 live store files **byte-identical**.
 - **Screenshots captured:** `step_39_shot_1_hero_after_quest.png`, `step_43.png`, `step_47_shot_1_my_worlds_list.png`, `step_49_shot_1_rowan_vale_switched_back_hero.png`, `step_65.png`, `step_69_shot_1_diag_overview_trends.png`, `step_71_shot_1_diag_agents_governance.png`, `step_71_shot_2_diag_traces_llm.png`, `step_78_shot_1_diag_execution_inspector.png`.
 
-## 8. Next Action
+## 8. F3 — Offline Release Candidate Decision Record (`DND-089` / `DND-090`)
 
-F2 is fully verified via pure real-UI browser interactions with zero blockers. Stopped before **F3** awaiting owner authorization.
+- **Date:** 2026-12-28 | **Release status:** **`OFFLINE RC READY`** (awaiting owner decision on live narration / remote access).
+- **Code basis:**
+  - Backend logic verified unchanged since F1's **`170 passed, 0 failed, 0 skipped, 1 warning`** isolated rerun at `eea4f8f` (`716.49s` / `0:11:56`).
+  - F2 added only responsive CSS fixes (`client/src/reader.css`, `client/src/components/diagnostics.css`), rebuilt via `cd client; npm run build` (`✓ built in 298ms`, `1,756` modules) and verified in real browsers on both `390×844` mobile (`0/20` overflowing buttons) and `1280×800` desktop (`0` console errors, `0` HTTP `>=400`).
+  - Final pure real-UI F2 verification passed all 5 journeys (commit `b26abef`).
+- **Friend-facing launch package:** [noesis-launch-guide.md](../noesis-launch-guide.md) (quick start/continue, backup/restore, secret-free config checklist, known issues, preview status, human playtest rubric).
+
+### Ticket Reconciliation (`DND-086`–`DND-090`)
+
+| Ticket | Status | Evidence / Notes |
+| --- | --- | --- |
+| `DND-086` | `Done` (offline RC) | Full Stoneglass real-UI journey passed (`Rowan Vale` distract + `Combat Rowan` combat branches, purchase, equip, reward, journal, reload). |
+| `DND-087` | `Done` (offline RC) | `The Dying Kingdom` launched, spoke with Captain Brenna, reloaded, switched back to Stoneglass with zero bleed. |
+| `DND-088` | `Deferred` | 4 remaining starters (`lurking_dark`, `blood_and_iron`, `courts_and_daggers`, `long_wander`) remain intentionally labeled previews. |
+| `DND-089` | `Done` | Full isolated `170/170` backend suite (`eea4f8f`) + `19/19` F2 acceptance suite + production build (`298ms`) + 5/5 live DB SHA-256 unchanged. |
+| `DND-090` | `Offline RC Ready` | Launch guide & human rubric delivered; **live OpenRouter narration & remote friend access NOT RUN** (require explicit owner authorization with cost/privacy review). |
+
+### Owner Decision Options (No Further NOESIS Development in This Plan)
+
+1. **Ship / play offline RC as-is** (deterministic tests passed; ready for local manual play).
+2. **Authorize an opt-in live playtest** (owner runs `start.bat` with OpenRouter enabled and scores the rubric in `docs/noesis-launch-guide.md`; cost depends on token usage per turn).
+3. **Hold for a named blocker** (none currently open; 4 Minor items documented in F2).
+
+## 9. Next Action
+
+Stopped after **F3**. Do not push, modify live saves, enable remote exposure, start **F4** (MSR precursor experiments), or initialize MSR without explicit owner authorization.
