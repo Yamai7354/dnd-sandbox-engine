@@ -77,6 +77,8 @@ def execute_purchase(
 
     item = InventoryItem(
         id=f"{listing.item_id}-{uuid.uuid4().hex[:4].upper()}",
+        template_id=listing.item_id,
+        provenance=f"purchase:{merchant_id}",
         name=listing.name,
         item_category=listing.item_category,
         weight=listing.weight,

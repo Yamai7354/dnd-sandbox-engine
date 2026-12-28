@@ -148,8 +148,22 @@ class PlayerCharacter(BaseModel):
         return edges
 
 
-def load_catalog_archetypes(graph_path: Path, *, limit: int = 25) -> list[dict[str, Any]]:
-    """Read seeded ``Archetype`` nodes from the NetworkX ``graph.json`` projection."""
+def load_catalog_archetypes(
+    graph_path: Path,
+    *,
+    limit: int = 25,
+    catalog_db: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Read seeded ``Archetype`` entries from SQL ``CatalogDB`` (falling back to ``graph.json``)."""
+    try:
+        from .catalog_db import CatalogDB
+
+        cdb = catalog_db if catalog_db is not None else CatalogDB()
+        rows = cdb.search(category="archetypes", limit=limit)
+        if rows:
+            return [{"label": r["label"], "id": r["catalog_id"]} for r in rows]
+    except Exception:
+        pass
     if not graph_path.exists():
         return []
     g = load_networkx_graph(graph_path)

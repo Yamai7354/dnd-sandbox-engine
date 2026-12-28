@@ -125,7 +125,9 @@ def test_dnd003_turn_idempotency_and_stale_revision(isolated_client, isolated_ap
     done1 = [e for e in ev1 if e["type"] == "done"]
     assert len(done1) == 1
     assert done1[0]["committed"] is True
-    assert done1[0]["revision"] == rev0 + 1
+    final_revision = c.get("/api/v2/dm/session").json()["revision"]
+    assert final_revision >= rev0 + 1  # governed proposals may commit additional revisions
+    assert done1[0]["revision"] == final_revision
 
     # Duplicate turn_id returns idempotent replay without creating a second revision
     r2 = c.post("/api/v2/dm/turn/stream", json={"message": "Greet the guard", "turn_id": "TRN-ABC"})
@@ -134,7 +136,8 @@ def test_dnd003_turn_idempotency_and_stale_revision(isolated_client, isolated_ap
     done2 = [e for e in ev2 if e["type"] == "done"]
     assert len(done2) == 1
     assert done2[0].get("idempotent_replay") is True
-    assert done2[0]["revision"] == rev0 + 1
+    assert done2[0]["revision"] == final_revision
+    assert c.get("/api/v2/dm/session").json()["revision"] == final_revision
 
     # Stale revision is rejected explicitly with 409
     r3 = c.post("/api/v2/dm/turn/stream", json={"message": "Walk inside", "turn_id": "TRN-DEF", "expected_revision": rev0})

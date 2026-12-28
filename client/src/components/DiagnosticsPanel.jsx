@@ -1,13 +1,18 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import './diagnostics.css';
+import ArchitectureInspector from './ArchitectureInspector';
+import { WorldObserver, CognitionObserver } from './IntelligenceDiagnostics';
 
 const TABS = [
   { id: 'overview', label: 'Overview & Trends' },
+  { id: 'world', label: 'World Observatory' },
+  { id: 'cognition', label: 'Cognition Lab' },
   { id: 'kg', label: 'Knowledge Graph & DBs' },
   { id: 'agents', label: 'Agents & Governance' },
   { id: 'traces', label: 'Traces & LLM Calls' },
   { id: 'runtime', label: 'Runtime & API' },
   { id: 'map', label: 'System Map' },
+  { id: 'architecture', label: 'Execution Inspector' },
 ];
 
 function LatencyChart({ series }) {
@@ -130,8 +135,10 @@ export default function DiagnosticsPanel({ onExit }) {
   const [tab, setTab] = useState('overview');
   const [data, setData] = useState(null);
   const [sys, setSys] = useState(null);
+  const [architecture, setArchitecture] = useState(null);
+  const [architectureError, setArchitectureError] = useState('');
   const [error, setError] = useState('');
-  const [pollMs, setPollMs] = useState(2500);
+  const [pollMs, setPollMs] = useState(5000);
   const [timeWindow, setTimeWindow] = useState('7d');
   const [bucket, setBucket] = useState('hour');
   const [selectedTrace, setSelectedTrace] = useState(null);
@@ -150,13 +157,15 @@ export default function DiagnosticsPanel({ onExit }) {
   const [kgQuery, setKgQuery] = useState('');
   const [kgRefresh, setKgRefresh] = useState(0);
   const [routeFilter, setRouteFilter] = useState('');
+  const [mapNode, setMapNode] = useState('');
 
   const fetchAll = useCallback(async () => {
     try {
       const headers = token ? { 'X-DND-Token': token } : {};
-      const [aRes, sRes] = await Promise.all([
+      const [aRes, sRes, archRes] = await Promise.all([
         fetch(`/api/v2/diagnostics/analytics?limit=60&window=${timeWindow}&bucket=${bucket}`, { headers }),
         fetch('/api/v2/diagnostics/system', { headers }),
+        tab === 'architecture' ? fetch('/api/v2/diagnostics/architecture', { headers }) : Promise.resolve(null),
       ]);
       if (!aRes.ok) {
         const body = await aRes.json().catch(() => ({}));
@@ -165,17 +174,30 @@ export default function DiagnosticsPanel({ onExit }) {
       }
       setData(await aRes.json());
       if (sRes.ok) setSys(await sRes.json());
+      if (archRes) {
+        if (archRes.ok) { setArchitecture(await archRes.json()); setArchitectureError(''); }
+        else { setArchitecture(null); setArchitectureError(`HTTP ${archRes.status}: ${archRes.statusText}`); }
+      }
       setError('');
     } catch (e) {
       setError(String(e));
     }
-  }, [token, timeWindow, bucket]);
+  }, [token, timeWindow, bucket, tab]);
 
   useEffect(() => {
     fetchAll();
     if (pollMs <= 0) return undefined;
-    const id = setInterval(fetchAll, pollMs);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (!document.hidden) fetchAll();
+    }, pollMs);
+    const onVis = () => {
+      if (!document.hidden) fetchAll();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [fetchAll, pollMs]);
 
   const clearTraces = async () => {
@@ -187,9 +209,24 @@ export default function DiagnosticsPanel({ onExit }) {
 
   const a = data?.analytics;
   const g = data?.governance;
+  const cognition = a?.world_intelligence?.cognition;
+  const ticks = a?.world_intelligence?.world_ticks;
   const rt = sys?.runtime;
   const dbs = sys?.databases;
   const agents = sys?.agents;
+  const mapDetails = {
+    ui: { title: 'Player surface', text: 'Player requests and committed gameplay traces.', target: 'traces', values: { Traces: a?.total_traces } },
+    api: { title: 'FastAPI', text: 'Mounted endpoints and runtime state.', target: 'runtime', values: { Routes: rt?.route_count, Revision: rt?.revision } },
+    model: { title: 'ModelRouter', text: 'Inference usage, latency, errors and finish reasons.', target: 'traces', values: { Calls: a?.total_llm_calls, Failed: a?.failed_calls, Truncated: a?.truncated_calls } },
+    scheduler: { title: 'Bounded event dispatcher', text: 'Scheduled jobs, agent activation and backlog.', target: 'agents', values: { Deferred: g?.jobs_deferred, Shadow: g?.jobs_shadow, Selected: cognition?.selected } },
+    mar: { title: 'MAR contracts & policy', text: 'Agent capability switches, requests and policy outcomes.', target: 'agents', values: { Mode: agents?.switches?.mode, Rejections: g?.receipts_rejected } },
+    gateway: { title: 'Transaction gateway', text: 'Proposal receipts and pending knowledge projections.', target: 'agents', values: { Committed: g?.receipts_committed, Rejected: g?.receipts_rejected, Pending: g?.outbox_pending } },
+    canon: { title: 'Canonical world state', text: 'Locations, events, off-screen operations, quests and clocks.', target: 'world', values: { 'World time (min)': rt?.world_time, NPCs: rt?.npc_count, Quests: rt?.quest_count } },
+    kgk: { title: 'Knowledge graph', text: 'Inspect the graph, entities, statements and database details.', target: 'kg', values: { Entities: dbs?.kgk_db?.tables?.entities, Statements: dbs?.kgk_db?.tables?.statements } },
+    observer: { title: 'Diagnostics observer', text: 'Persisted measurements, trends and call traces.', target: 'overview', values: { Traces: a?.total_traces, 'Database MB': dbs?.diagnostics_db?.size_mb } },
+    cognition: { title: 'Actor cognition', text: 'Individual pressure, needs, reasoning and retained record history.', target: 'cognition', values: { 'Pressure samples': cognition?.pressure_samples, 'Mean pressure': cognition?.pressure_avg } },
+  };
+  const nodeProps = id => ({ role: 'button', tabIndex: 0, 'aria-pressed': mapNode === id, onClick: () => setMapNode(id), onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setMapNode(id); } } });
 
   const finishItems = a ? Object.entries(a.finish_reason_counts || {}).map(([label, value]) => ({ label, value })) : [];
   const govItems = a ? Object.entries(a.governance_totals || {}).map(([label, value]) => ({ label, value })) : [];
@@ -243,6 +280,7 @@ export default function DiagnosticsPanel({ onExit }) {
       <main className="diag-body">
       {error && <div className="diag-error-banner">{error}</div>}
 
+      {tab === 'architecture' && <ArchitectureInspector snapshot={architecture} error={architectureError} token={token} onRefresh={fetchAll}/>}
       {tab === 'overview' && (
         <>
           <section className="diag-kpis">
@@ -259,6 +297,32 @@ export default function DiagnosticsPanel({ onExit }) {
             <div className="diag-card"><h3>LLM Finish Reasons</h3><BarBreakdown items={finishItems} colorFn={lbl => (lbl === 'stop' ? 'ok' : lbl === 'length' ? 'warn' : lbl === 'error' ? 'err' : 'purple')} /></div>
             <div className="diag-card"><h3>Governance Proposal &amp; Outbox Totals</h3><BarBreakdown items={govItems} colorFn={lbl => (lbl === 'committed' || lbl === 'projected' ? 'ok' : lbl === 'rejected' ? 'err' : 'warn')} /></div>
             <div className="diag-card"><h3>Stage Timing Averages</h3><BarBreakdown items={stageItems} colorFn={() => 'purple'} /></div>
+          </section>
+
+          <section className="diag-grid">
+            <div className="diag-card">
+              <h3>Cognitive Pressure &amp; Reasoning</h3>
+              {cognition?.dispatches ? <>
+                <p>Pressure (0–1): avg {cognition.pressure_avg ?? '—'} · min {cognition.pressure_min ?? '—'} · max {cognition.pressure_max ?? '—'} ({cognition.pressure_samples} evaluations)</p>
+                <BarBreakdown items={Object.entries(cognition.tiers || {}).map(([label, value]) => ({ label, value }))} colorFn={() => 'purple'} />
+                <BarBreakdown items={[
+                  { label: 'Deterministic decisions', value: cognition.deterministic_decisions },
+                  { label: 'Model decisions', value: cognition.model_decisions },
+                  { label: 'New evidence evaluations', value: cognition.new_evidence_samples },
+                  { label: 'Actor proposals committed', value: cognition.actor_proposals_committed },
+                  { label: 'Domain proposals committed', value: cognition.domain_proposals_committed },
+                  { label: 'Jobs enqueued', value: cognition.enqueued },
+                  { label: 'Jobs selected', value: cognition.selected },
+                ]} colorFn={() => 'ok'} />
+              </> : <p>No cognitive dispatch measurements in this window yet.</p>}
+            </div>
+            <div className="diag-card">
+              <h3>World Simulation</h3>
+              {ticks?.ticks ? <>
+                <p>{ticks.ticks} committed ticks · {ticks.minutes} simulated minutes</p>
+                <BarBreakdown items={Object.entries(ticks).filter(([label]) => !['ticks', 'minutes'].includes(label)).map(([label, value]) => ({ label: ({actors_processed:'baseline actors processed', factions_progressed:'baseline factions progressed'}[label] || label.replaceAll('_', ' ')), value }))} colorFn={() => 'ok'} />
+              </> : <p>No world ticks recorded in this window yet.</p>}
+            </div>
           </section>
 
           <section className="diag-card">
@@ -282,6 +346,9 @@ export default function DiagnosticsPanel({ onExit }) {
           </section>
         </>
       )}
+
+      {tab === 'world' && <WorldObserver world={sys?.world_observer} />}
+      {tab === 'cognition' && <CognitionObserver analytics={a} world={sys?.world_observer} actors={agents?.actors} />}
 
       {tab === 'kg' && (
         <>
@@ -437,11 +504,15 @@ export default function DiagnosticsPanel({ onExit }) {
               <div className="diag-anchor-list">
                 <strong>Trace {selectedTrace.trace_id} — Pinned Anchors</strong>
                 {selectedTrace.error && <div className="diag-error-banner" style={{ marginTop: 8 }}>{selectedTrace.error}</div>}
-                <pre className="diag-pre">{JSON.stringify(selectedTrace.anchors, null, 2)}</pre>
+                {(selectedTrace.anchors || []).map((anchor,i)=><details className="intel-entry" key={`${anchor.anchor}-${i}`}><summary><strong>{anchor.anchor.replaceAll('_',' ')}</strong> · <span className={`diag-pill ${anchor.status}`}>{anchor.status}</span> · {anchor.duration_ms == null ? '—' : `${anchor.duration_ms}ms`}</summary>{anchor.reason&&<p>{anchor.reason}</p>}<pre className="diag-pre">{JSON.stringify(anchor.detail || {}, null, 2)}</pre></details>)}
               </div>
             )}
           </section>
 
+          <section className="diag-card">
+            <h3>Inference breakdown by task &amp; model</h3>
+            {a?.model_breakdown?.length ? <table className="diag-table"><thead><tr><th>Task / Model</th><th>Calls</th><th>Errors / Trimmed</th><th>Known tokens P/C</th><th>Unknown usage</th><th>Avg / P95 ms</th></tr></thead><tbody>{a.model_breakdown.map(r=><tr key={`${r.task}:${r.model}`}><td><strong>{r.task}</strong><br/>{r.model}</td><td>{r.calls}</td><td>{r.errors} / {r.truncated}</td><td>{r.prompt_tokens} / {r.completion_tokens}</td><td>{r.unknown_usage}</td><td>{r.avg_ms ?? '—'} / {r.p95_ms ?? '—'}</td></tr>)}</tbody></table> : <p className="intel-note">No inference calls recorded.</p>}
+          </section>
           <section className="diag-card">
             <h3>Recent LLM Calls (finish_reason, tokens, TTFT, errors)</h3>
             {!data?.llm_calls?.length ? <div className="diag-empty">No LLM calls recorded yet.</div> : (
@@ -522,52 +593,55 @@ export default function DiagnosticsPanel({ onExit }) {
       {tab === 'map' && (
         <section className="diag-card">
           <h3>Live Noesis System Map</h3>
+          <button type="button" className="diag-btn" onClick={()=>setTab('architecture')}>Inspect actual executions</button>
           <div className="diag-sysmap">
             <div className="diag-map-row">
-              <div className="diag-map-node accent">
+              <div className="diag-map-node accent" {...nodeProps('ui')}>
                 <strong>Player UI (React / Vite)</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>Scene, Map, Hero, Journal, Artwork, Rules, Dice</div>
               </div>
-              <div className="diag-map-node accent">
+              <div className="diag-map-node accent" {...nodeProps('api')}>
                 <strong>FastAPI v2 Surface</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>{rt?.route_count ?? '—'} routes · rev r{rt?.revision ?? '—'} · branch b{rt?.branch_generation ?? '—'}</div>
               </div>
-              <div className="diag-map-node purple">
+              <div className="diag-map-node purple" {...nodeProps('model')}>
                 <strong>ModelRouter</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>Calls: {a?.total_llm_calls ?? 0} · Trunc: {a?.truncated_calls ?? 0} · Fail: {a?.failed_calls ?? 0}</div>
               </div>
             </div>
             <div className="diag-map-arrow">▼ committed events &amp; player actions ▼</div>
             <div className="diag-map-row">
-              <div className="diag-map-node green">
+              <div className="diag-map-node green" {...nodeProps('scheduler')}>
                 <strong>BoundedEventDispatcher</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>Mode: {agents?.switches?.mode || '—'} · Deferred: {g?.jobs_deferred ?? 0} · Shadow: {g?.jobs_shadow ?? 0}</div>
               </div>
-              <div className="diag-map-node green">
+              <div className="diag-map-node green" {...nodeProps('mar')}>
                 <strong>MAR ToolBus &amp; PolicyEngine</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>Host-owned contracts · Read-only Narrator</div>
               </div>
-              <div className="diag-map-node green">
+              <div className="diag-map-node green" {...nodeProps('gateway')}>
                 <strong>WorldTransactionGateway</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>Committed: {g?.receipts_committed ?? 0} · Rejected: {g?.receipts_rejected ?? 0}</div>
               </div>
             </div>
             <div className="diag-map-arrow">▼ three isolated SQLite databases ▼</div>
             <div className="diag-map-row">
-              <div className="diag-map-node accent">
+              <div className="diag-map-node accent" {...nodeProps('canon')}>
                 <strong>dnd_state.db (Canon)</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>{dbs?.state_db?.size_mb ?? 0} MB · {dbs?.state_db?.journal_mode || '—'} · Outbox pending: {g?.outbox_pending ?? 0}</div>
               </div>
-              <div className="diag-map-node purple">
+              <div className="diag-map-node purple" {...nodeProps('kgk')}>
                 <strong>kgk.db (Projection + Lineage)</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>{dbs?.kgk_db?.size_mb ?? 0} MB · {dbs?.kgk_db?.tables?.entities ?? 0} entities · {dbs?.kgk_db?.tables?.statements ?? 0} statements</div>
               </div>
-              <div className="diag-map-node amber">
+              <div className="diag-map-node amber" {...nodeProps('observer')}>
                 <strong>diagnostics.db (Observer)</strong>
                 <div style={{ color: '#8b949e', marginTop: 4 }}>{dbs?.diagnostics_db?.size_mb ?? 0} MB · {a?.total_traces ?? 0} traces · {a?.total_llm_calls ?? 0} LLM calls</div>
               </div>
             </div>
+            <div className="diag-map-row"><div className="diag-map-node green" {...nodeProps('cognition')}><strong>Actor cognition</strong><div>Pressure, needs, beliefs and decisions</div></div></div>
           </div>
+          {mapDetails[mapNode] ? <div className="intel-map-detail"><h3>{mapDetails[mapNode].title}</h3><p>{mapDetails[mapNode].text}</p><div className="diag-kv">{Object.entries(mapDetails[mapNode].values).map(([key,value])=><React.Fragment key={key}><span className="diag-kv-k">{key}</span><span>{value ?? '—'}</span></React.Fragment>)}</div><button className="diag-btn" onClick={()=>setTab(mapDetails[mapNode].target)}>Open subsystem analytics</button></div> : <p className="intel-note">Select a system node to inspect its live statistics and open its analytics.</p>}
         </section>
       )}
       </main>

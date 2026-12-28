@@ -31,6 +31,9 @@ class WorldEvent(BaseModel):
     status: Literal["scheduled", "resolved"] = "scheduled"
     resolved_at: int | None = None
     discoverable: bool = True
+    canon_effect: dict[str, Any] | None = None  # host-authored exact effect; never supplied by player prose
+    branch_generation: int | None = None
+    interaction_kind: str = ""  # server-authored situated encounter evidence
 
 
 class NPCActor(BaseModel):
@@ -46,6 +49,12 @@ class NPCActor(BaseModel):
     next_action: str = "hold"
     status: Literal["active", "incapacitated", "departed"] = "active"
     last_acted_time: int = -1
+    # Linked creatures are materialized members of one canonical habitat population.
+    species_id: str = ""
+    habitat_id: str = ""
+    creature_hp: int | None = None
+    creature_max_hp: int | None = None
+    creature_state: Literal["resident", "retreated", "dead", "scarcity_lost"] | None = None
 
 
 class FactionOperation(BaseModel):
@@ -91,7 +100,9 @@ class WorldSimulationState(BaseModel):
     npc_actors: list[NPCActor] = Field(default_factory=list)
     faction_states: list[FactionState] = Field(default_factory=list)
     quest_records: list[QuestRecord] = Field(default_factory=list)
+    ecology: dict[str, Any] = Field(default_factory=dict)
     last_tick_summary: dict[str, Any] = Field(default_factory=dict)
+    autonomous_epoch: dict[str, Any] = Field(default_factory=dict)  # owner/budget of last elapsed tick
 
 
 # ── Persistence Helpers ──────────────────────────────────────────────────────
@@ -137,20 +148,36 @@ def propose_npc_action(actor: NPCActor, state: WorldSimulationState) -> dict[str
     """Deterministic utility-based NPC action proposal (no cloud LLM per entity)."""
     if actor.status != "active":
         return {"npc_id": actor.npc_id, "action": "none", "reason": actor.status}
+    if actor.species_id:
+        from .ecology import creature_context, choose_creature_action
+        context = creature_context(state, actor)
+        if context:
+            return {"npc_id":actor.npc_id, "action":choose_creature_action(context), "reason":"ecological_needs"}
+        return {"npc_id":actor.npc_id,"action":"hold","reason":"missing_creature_population"}
     if not actor.goals:
         return {"npc_id": actor.npc_id, "action": "hold", "reason": "no_active_goal"}
-    primary_goal = actor.goals[0].lower()
+    return {"npc_id": actor.npc_id, "action": choose_goal_action(actor.goals, actor.resources), "goal": actor.goals[0]}
+
+
+def choose_goal_action(goals: list[str], resources: int) -> str:
+    """Shared pure goal-policy primitive; cognition can override it with situated needs/beliefs."""
+    if not goals:
+        return "hold"
+    primary_goal = goals[0].lower()
     if "protect" in primary_goal or "guard" in primary_goal or "order" in primary_goal:
-        return {"npc_id": actor.npc_id, "action": "patrol", "goal": actor.goals[0]}
+        return "patrol"
     if "expose" in primary_goal or "investigate" in primary_goal or "find" in primary_goal:
-        return {"npc_id": actor.npc_id, "action": "investigate", "goal": actor.goals[0]}
+        return "investigate"
+    if resources <= 0:
+        return "gather_resources"
     if "profit" in primary_goal or "smuggle" in primary_goal or "steal" in primary_goal:
-        if actor.resources <= 0:
-            return {"npc_id": actor.npc_id, "action": "gather_resources", "goal": actor.goals[0]}
-        return {"npc_id": actor.npc_id, "action": "scheme", "goal": actor.goals[0]}
-    if actor.resources <= 0:
-        return {"npc_id": actor.npc_id, "action": "gather_resources", "goal": actor.goals[0]}
-    return {"npc_id": actor.npc_id, "action": "pursue_goal", "goal": actor.goals[0]}
+        return "scheme"
+    return "pursue_goal"
+
+
+def governed_epoch_allowed(state: WorldSimulationState, role: str) -> bool:
+    epoch = state.autonomous_epoch
+    return epoch.get("world_time") != state.world_time or epoch.get(f"{role}_owner") != "baseline"
 
 
 def validate_and_apply_npc_proposal(
@@ -159,7 +186,7 @@ def validate_and_apply_npc_proposal(
     state: WorldSimulationState,
 ) -> WorldEvent | None:
     """Validate an NPC proposal before mutating actor/world state."""
-    if actor.status != "active":
+    if actor.status != "active" or actor.last_acted_time >= state.world_time:
         return None
     action = str(proposal.get("action") or "hold")
     actor.next_action = action
@@ -178,7 +205,7 @@ def validate_and_apply_npc_proposal(
             resolved_at=state.world_time,
             discoverable=True,
         )
-    if action in ("scheme", "investigate", "patrol", "pursue_goal"):
+    if action in ("scheme", "investigate", "patrol", "pursue_goal", "seek_safety", "investigate_claim", "forage", "defend", "flee", "attack"):
         return WorldEvent(
             due_time=state.world_time,
             kind="npc_action",
@@ -195,6 +222,42 @@ def validate_and_apply_npc_proposal(
 
 
 # ── Faction Intervention (DND-015) ───────────────────────────────────────────
+
+def faction_already_acted(fac: FactionState, world_time: int) -> bool:
+    return any(op.last_tick_time >= world_time for op in fac.operations)
+
+
+def select_faction_operation(fac: FactionState, world_time: int) -> FactionOperation | None:
+    """One operation per faction per clock value; stable order across policies."""
+    if faction_already_acted(fac, world_time):
+        return None
+    return next((op for op in sorted(fac.operations, key=lambda o: o.op_id)
+                 if op.status == "active"), None)
+
+
+def apply_faction_step(fac: FactionState, op: FactionOperation, state: WorldSimulationState) -> tuple[str, WorldEvent | None]:
+    """Shared canonical progress rule for baseline and governed operations."""
+    if op.status != "active" or faction_already_acted(fac, state.world_time):
+        return "already_acted_or_inactive", None
+    if op.resource_cost < 0 or op.required_progress <= 0:
+        return "invalid_operation", None
+    op.last_tick_time = state.world_time
+    if fac.resources < op.resource_cost:
+        op.status = "paused"
+        return "paused", None
+    fac.resources -= op.resource_cost
+    op.progress += 1
+    if op.progress >= op.required_progress:
+        op.status = "completed"
+    ev = WorldEvent(
+        due_time=state.world_time, kind="faction_action",
+        title=f"{fac.name} advanced {op.label} ({op.progress}/{op.required_progress})",
+        detail=op.goal, location=op.target, affected_entities=[fac.faction_id, op.op_id],
+        source=f"faction:{fac.faction_id}", status="resolved",
+        resolved_at=state.world_time, discoverable=op.status == "completed",
+    )
+    return op.status, ev
+
 
 def apply_faction_intervention(
     state: WorldSimulationState,
@@ -285,18 +348,26 @@ def advance_world_time(
     clocks: list[DynamicClock] | None = None,
     max_actors_per_tick: int = 8,
     max_events_per_tick: int = 12,
+    actor_owner: Literal["baseline", "governed"] = "baseline",
+    faction_owner: Literal["baseline", "governed"] = "baseline",
 ) -> dict[str, Any]:
     """Advance in-game time deterministically through ordered simulation phases.
 
     Idempotent by ``action_id``: retrying the same action returns immediately
     without advancing time, clocks, factions, or NPCs twice.
     """
+    from .architecture_observer import observe
     if action_id and action_id in state.processed_action_ids:
+        observe("clock", status="skipped", reason="duplicate_action")
         return {"skipped_duplicate": True, "world_time": state.world_time}
 
     delta = max(0, int(minutes))
     prev_time = state.world_time
     state.world_time += delta
+    if delta:
+        state.autonomous_epoch = {"world_time":state.world_time, "actor_owner":actor_owner,
+                                  "faction_owner":faction_owner, "max_actors_per_tick":max_actors_per_tick}
+    observe("clock", minutes=delta, before=prev_time, after=state.world_time)
     if action_id:
         state.processed_action_ids.append(action_id)
         state.processed_action_ids = state.processed_action_ids[-200:]
@@ -318,13 +389,14 @@ def advance_world_time(
         else:
             still_pending.append(ev)
     state.pending_events = still_pending
+    observe("events", resolved=len(resolved_this_tick), pending=len(still_pending))
 
-    # Phase 2: Bounded NPC actor decisions
-    if delta > 0:
+    # Phase 2: Only the selected authority may mutate actors.
+    if delta > 0 and actor_owner == "baseline":
         for actor in sorted(state.npc_actors, key=lambda a: a.npc_id):
             if actors_processed >= max_actors_per_tick:
                 break
-            if actor.status != "active" or actor.last_acted_time == state.world_time:
+            if actor.status != "active" or actor.last_acted_time >= state.world_time:
                 continue
             proposal = propose_npc_action(actor, state)
             ev = validate_and_apply_npc_proposal(actor, proposal, state)
@@ -333,35 +405,29 @@ def advance_world_time(
                 resolved_this_tick.append(ev.event_id)
             actors_processed += 1
 
-    # Phase 3: Faction strategies and resource-constrained operations
-    if delta > 0:
+    observe("npc_policy", status="ok" if delta and actor_owner == "baseline" else "skipped", owner=actor_owner, processed=actors_processed, available=len(state.npc_actors))
+
+    # Phase 3: Only the selected authority may spend resources/progress operations.
+    if delta > 0 and faction_owner == "baseline":
         for fac in sorted(state.faction_states, key=lambda f: f.faction_id):
-            for op in sorted(fac.operations, key=lambda o: o.op_id):
-                if op.status != "active" or op.last_tick_time == state.world_time:
-                    continue
-                if fac.resources < op.resource_cost:
-                    op.status = "paused"
-                    continue
-                fac.resources -= op.resource_cost
-                op.progress += 1
-                op.last_tick_time = state.world_time
+            op = select_faction_operation(fac, state.world_time)
+            if op is None:
+                continue
+            outcome, ev = apply_faction_step(fac, op, state)
+            if ev is not None:
+                state.resolved_events.append(ev)
+                resolved_this_tick.append(ev.event_id)
                 factions_progressed.append(f"{fac.name}:{op.label}")
-                if op.progress >= op.required_progress:
-                    op.status = "completed"
-                    ev = WorldEvent(
-                        due_time=state.world_time,
-                        kind="faction_action",
-                        title=f"{fac.name} completed: {op.label}",
-                        detail=op.goal or f"Operation '{op.label}' finished.",
-                        location=op.target,
-                        affected_entities=[fac.faction_id, op.op_id],
-                        source=f"faction:{fac.faction_id}",
-                        status="resolved",
-                        resolved_at=state.world_time,
-                    )
-                    state.resolved_events.append(ev)
-                    resolved_this_tick.append(ev.event_id)
-                break  # One active operation step per faction per tick
+
+    observe("factions", status="ok" if delta and faction_owner == "baseline" else "skipped", owner=faction_owner, progressed=len(factions_progressed), available=len(state.faction_states))
+
+    # Ecology uses elapsed-time intervals (not number of API calls).
+    if delta > 0 and state.ecology:
+        from .ecology import tick_world_ecology
+        ecology_summary = tick_world_ecology(state.ecology, prev_time, state.world_time, living=state)
+        observe("ecology", status="ok" if ecology_summary["intervals_processed"] else "skipped", **ecology_summary)
+    else:
+        observe("ecology", status="skipped", reason="no_ecology" if not state.ecology else "no_elapsed_time")
 
     # Phase 4: Resolve triggered threat clocks exactly once
     if clocks:
@@ -390,6 +456,8 @@ def advance_world_time(
                 if transition_quest(state, quest.quest_id, "expired", cause_event_id=action_id or "world_time"):
                     quests_expired.append(quest.quest_id)
 
+    observe("clocks_quests", clocks_resolved=len(clocks_resolved), quests_expired=len(quests_expired))
+
     # Bound resolved event history to avoid unbounded growth
     state.resolved_events = state.resolved_events[-200:]
 
@@ -401,6 +469,9 @@ def advance_world_time(
         "events_resolved": resolved_this_tick,
         "events_still_pending": len(state.pending_events),
         "actors_processed": actors_processed,
+        "actor_owner": actor_owner,
+        "faction_owner": faction_owner,
+        "max_actors_per_tick": max_actors_per_tick,
         "factions_progressed": factions_progressed,
         "clocks_resolved": clocks_resolved,
         "quests_expired": quests_expired,

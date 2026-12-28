@@ -48,6 +48,7 @@ class GenesisRunState(BaseModel):
     concept: str
     style: str = ""
     budget: GenerationBudget = Field(default_factory=lambda: BUDGET_PROFILES["standard"])
+    fantasy_only: bool = False
     completed_stages: list[str] = Field(default_factory=list)
     stage_outputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
     failed_stage: str | None = None
@@ -67,7 +68,7 @@ def _detect_genre(concept: str, style: str) -> tuple[str, Literal["ancient", "me
 
 
 def _stage_laws(run: GenesisRunState) -> dict[str, Any]:
-    genre, tech, magic, use_srd = _detect_genre(run.concept, run.style)
+    genre, tech, magic, use_srd = ("fantasy", "medieval", "low", True) if run.fantasy_only else _detect_genre(run.concept, run.style)
     rng = random.Random(f"{run.seed}:laws")
     titles = {
         "scifi": ["Kepler Ring", "Aetheris Station", "Cinder Array", "Drift Outpost"],
@@ -367,10 +368,26 @@ def run_staged_genesis(
     profile: Literal["compact", "standard", "expansive"] = "standard",
     resume_state: GenesisRunState | None = None,
     fail_on_stage: str | None = None,
+    constraints: Any | None = None,
+    catalog_db: Any | None = None,
+    catalog_version: int | None = None,
 ) -> tuple[WorldBlueprint, GenesisRunState]:
-    """Execute staged deterministic genesis with budget bounds and stage resume support."""
+    """Execute staged deterministic genesis with budget bounds, optional constraints/catalog, and stage resume."""
+    from .fantasy_constraints import WorldConstraints, validate_world_constraints
+
+    validated_constraints: WorldConstraints | None = None
+    if constraints is not None:
+        validated_constraints = (
+            constraints
+            if isinstance(constraints, WorldConstraints)
+            else WorldConstraints.model_validate(constraints)
+        )
+        check = validate_world_constraints(validated_constraints, requested_text=f"{concept} {style}")
+        if not check["valid"]:
+            raise ValueError(f"World constraints validation failed: {'; '.join(check['errors'])}")
+
     budget = BUDGET_PROFILES.get(profile, BUDGET_PROFILES["standard"])
-    state = resume_state.model_copy(deep=True) if resume_state is not None else GenesisRunState(seed=seed, concept=concept, style=style, budget=budget)
+    state = resume_state.model_copy(deep=True) if resume_state is not None else GenesisRunState(seed=seed, concept=concept, style=style, budget=budget, fantasy_only=validated_constraints is not None)
     state.failed_stage = None
     state.error = None
 
@@ -390,6 +407,127 @@ def run_staged_genesis(
     eco_out = state.stage_outputs["ecology"]
     econ_out = state.stage_outputs["economy"]
     act_out = state.stage_outputs["actors"]
+
+    pinned_catalog_refs: list[dict[str, Any]] = []
+    if validated_constraints is not None:
+        laws_out = dict(laws_out)
+        laws_dict = dict(laws_out["laws"])
+        laws_dict["genre"] = validated_constraints.genre_label
+        laws_dict["tone"] = validated_constraints.tone
+        laws_dict["magic_level"] = validated_constraints.magic_level
+        laws_dict["tech_level"] = (
+            "medieval" if validated_constraints.tech_level == "early_renaissance" else validated_constraints.tech_level
+        )
+        laws_dict["custom_laws"] = list(validated_constraints.custom_notes) or laws_dict.get("custom_laws", [])
+        laws_out["laws"] = laws_dict
+
+    # Optional catalog-backed selection (DND-067): deterministic, respects excluded categories
+    if catalog_db is not None and validated_constraints is not None:
+        excluded = [c.lower() for c in validated_constraints.excluded_categories]
+        genre_key = "fantasy"
+        rng_cat = random.Random(f"{state.seed}:catalog")
+        items_out = list(eco_out["item_templates"])
+        creatures_out = list(eco_out["creature_templates"])
+        res_ids = [r["resource_id"] for r in geo_out["resources"]]
+        hab_id = geo_out["locations"][-1]["location_id"]
+
+        if "weapons" not in excluded:
+            weps = catalog_db.search(
+                category="weapons",
+                genre=genre_key,
+                exclude_categories=excluded,
+                limit=40,
+            )
+            if weps:
+                pick = weps[rng_cat.randrange(len(weps))]
+                pinned_catalog_refs.append({"catalog_id": pick["catalog_id"], "category": "weapons", "version": pick.get("template_version", 1), "properties": dict(pick.get("properties") or {})})
+                # Replace the generic weapon while retaining the original stable template ID
+                # and dependent instance/merchant references.
+                props = pick.get("properties") or {}
+                import re
+                raw_damage = str(props.get("damage_dice") or props.get("damage") or "1d6")
+                damage = raw_damage if re.fullmatch(r"\d+d\d+(?:[+-]\d+)?", raw_damage) else "1d6"
+                def safe_number(value, default, maximum):
+                    try:
+                        number = float(value)
+                        return number if 0 <= number <= maximum else default
+                    except (ValueError, TypeError):
+                        return default
+                template = next((i for i in items_out if i["item_category"] == "weapon"), None)
+                item = ItemTemplate(
+                    template_id=template["template_id"] if template else stable_id("ITM", state.seed, pick["catalog_id"]),
+                    name=pick["label"], item_category="weapon", weight=safe_number(props.get("weight"), 2.5, 100),
+                    slot="main_hand", stat_modifiers={"attack": 1}, damage_dice=damage,
+                    base_price=int(safe_number(props.get("base_price", props.get("price_gp")), 30, 10000)),
+                    source_resources=[res_ids[0]] if res_ids else [], descriptive_traits=[f"catalog:{pick['catalog_id']}"])
+                if template:
+                    items_out[items_out.index(template)] = item.model_dump()
+                else:
+                    items_out.append(item.model_dump())
+        if "monsters" not in excluded:
+            mons = catalog_db.search(
+                category="monsters",
+                genre=genre_key,
+                exclude_categories=excluded,
+                limit=40,
+            )
+            if mons:
+                pick = mons[rng_cat.randrange(len(mons))]
+                pinned_catalog_refs.append({"catalog_id": pick["catalog_id"], "category": "monsters", "version": pick.get("template_version", 1), "properties": dict(pick.get("properties") or {})})
+                props = pick.get("properties") or {}
+                def bounded_int(value, default, cap):
+                    try:
+                        return max(1, min(cap, int(float(value))))
+                    except (ValueError, TypeError, OverflowError):
+                        return default
+                original = creatures_out[0] if creatures_out else None
+                new_creature = CreatureTemplate(
+                    template_id=original["template_id"] if original else stable_id("CRE", state.seed, pick["catalog_id"]),
+                    name=pick["label"], habitat_location_ids=[hab_id], threat_level="medium",
+                    hp=bounded_int(props.get("hp"),14,100), ac=bounded_int(props.get("ac"),12,25),
+                    damage_dice="1d6", xp_reward=55, descriptive_traits=[f"catalog:{pick['catalog_id']}"])
+                if original:
+                    creatures_out[0] = new_creature.model_dump()
+                else:
+                    creatures_out.append(new_creature.model_dump())
+        eco_out = dict(eco_out)
+        eco_out["item_templates"] = items_out
+        eco_out["creature_templates"] = creatures_out
+
+    if validated_constraints is not None:
+        # Apply exclusions to ALL templates, not just catalog additions; prune dependent references.
+        excluded = {c.lower() for c in validated_constraints.excluded_categories}
+        allowed = set(validated_constraints.allowed_equipment_categories)
+        eco_out = dict(eco_out)
+        items = [t for t in eco_out["item_templates"]
+                 if t["item_category"] in allowed and t["item_category"] not in excluded
+                 and t["item_category"] + "s" not in excluded and "items" not in excluded]
+        item_ids = {t["template_id"] for t in items}
+        eco_out["item_templates"] = items
+        eco_out["item_instances"] = [i for i in eco_out["item_instances"] if i["template_id"] in item_ids]
+        instance_ids = {i["instance_id"] for i in eco_out["item_instances"]}
+        act_out = dict(act_out)
+        act_out["actors"] = [{**a, "item_instance_ids": [i for i in a["item_instance_ids"] if i in instance_ids]} for a in act_out["actors"]]
+        if excluded & {"monsters", "monster", "creatures", "creature"}:
+            eco_out["creature_templates"] = []
+        econ_out = dict(econ_out)
+        econ_out["merchants"] = [{**m, "item_template_ids": [i for i in m["item_template_ids"] if i in item_ids]}
+                                  for m in econ_out["merchants"]]
+        used_catalog_ids = {t.split(":", 1)[1] for obj in [*eco_out["item_templates"],*eco_out["creature_templates"]] for t in obj.get("descriptive_traits",[]) if t.startswith("catalog:")}
+        pinned_catalog_refs = [r for r in pinned_catalog_refs if r["catalog_id"] in used_catalog_ids]
+
+    metadata: dict[str, Any] = {
+        "profile": state.budget.profile,
+        "live_calls_used": state.live_calls_used,
+    }
+    if validated_constraints is not None:
+        metadata["constraints"] = validated_constraints.model_dump()
+    if catalog_version is not None:
+        metadata["catalog_version"] = int(catalog_version)
+    elif catalog_db is not None and hasattr(catalog_db, "schema_version"):
+        metadata["catalog_version"] = int(catalog_db.schema_version())
+    if pinned_catalog_refs:
+        metadata["pinned_catalog_refs"] = pinned_catalog_refs
 
     blueprint = WorldBlueprint(
         world_id=laws_out["world_id"],
@@ -412,7 +550,7 @@ def run_staged_genesis(
         actors=[BlueprintActor.model_validate(a) for a in act_out["actors"]],
         quests=[BlueprintQuest.model_validate(q) for q in econ_out["quests"]],
         clocks=[BlueprintClock.model_validate(c) for c in econ_out["clocks"]],
-        metadata={"profile": state.budget.profile, "live_calls_used": state.live_calls_used},
+        metadata=metadata,
     )
     errors = blueprint.validate_integrity()
     if errors:

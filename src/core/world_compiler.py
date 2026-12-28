@@ -28,6 +28,7 @@ def compile_blueprint_to_session(
     world_id: str | None = None,
     allow_overwrite: bool = False,
     starting_gold: int = 60,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Validate and atomically compile a ``WorldBlueprint`` into an isolated campaign session.
 
@@ -93,7 +94,9 @@ def compile_blueprint_to_session(
         ],
     )
 
+    from .ecology import seed_world_ecology
     living = WorldSimulationState(
+        ecology=seed_world_ecology(blueprint),
         world_time=0,
         rng_seed=blueprint.seed,
         npc_actors=[
@@ -200,17 +203,49 @@ def compile_blueprint_to_session(
             record_discovery(disc, kind="quest", key=q.title, label=q.title, source="genesis")
 
     # Stage all writes atomically in one SQLite transaction
-    ensure_session_record(db, campaign_id, target_wid, label=blueprint.name)
+    ensure_session_record(db, campaign_id, target_wid, label=blueprint.name, commit=False)
     scoped_set(db, campaign_id, target_wid, "world_blueprint", blueprint.model_dump(), commit=False)
     scoped_set(db, campaign_id, target_wid, "active_ruleset", blueprint.ruleset.model_dump(), commit=False)
     scoped_set(db, campaign_id, target_wid, "dm_director_notes", notes.model_dump(), commit=False)
     scoped_set(db, campaign_id, target_wid, "player_location", start_loc.name, commit=False)
     scoped_set(db, campaign_id, target_wid, "player_gold", int(starting_gold), commit=False)
     scoped_set(db, campaign_id, target_wid, "dynamic_clocks", [c.model_dump() for c in clocks], commit=False)
+    from .ecology import materialize_local_creatures
+    materialize_local_creatures(living, blueprint.model_dump(), start_loc.name)
     save_living_world(db, campaign_id, target_wid, living, commit=False)
     save_discovery(db, campaign_id, target_wid, disc, commit=False)
     save_merchants(db, campaign_id, target_wid, merchants, commit=False)
-    rev = bump_revision(db, campaign_id, target_wid, commit=True)
+    from .template_inheritance import create_local_template, ContentInstance
+    pinned = {r["catalog_id"]: r for r in blueprint.metadata.get("pinned_catalog_refs", [])}
+    snapshots, instance_records, template_ids = {}, {}, {}
+    for template in [*blueprint.item_templates, *blueprint.creature_templates]:
+        kind = "Item" if hasattr(template, "item_category") else "Monster"
+        properties = template.model_dump()
+        source = next((t.split(":", 1)[1] for t in template.descriptive_traits if t.startswith("catalog:")), None)
+        ref = pinned.get(source)
+        record = create_local_template(world_id=target_wid, node_type=kind,
+            category=template.item_category if kind == "Item" else "monsters", label=template.name, properties=properties)
+        # Use the canonical blueprint ID as the immutable runtime snapshot key.
+        record.world_template_id = f"{target_wid}:{template.template_id}"
+        record.created_at = 0
+        if ref:
+            record.origin_catalog_id = source
+            record.origin_catalog_version = ref["version"]
+            record.base_properties = ref.get("properties", {})
+            record.overrides = properties
+            record.effective_properties = {**record.base_properties, **properties}
+            record.is_local_original = False
+            record.source_provenance = f"catalog:{source}@v{ref['version']}"
+        snapshots[record.world_template_id] = record.model_dump()
+        template_ids[template.template_id] = record.world_template_id
+    for instance in blueprint.item_instances:
+        record = ContentInstance(instance_id=instance.instance_id, world_id=target_wid,
+            world_template_id=template_ids[instance.template_id], label=tpl_by_id[instance.template_id].name,
+            owner_id=instance.owner_id, condition=instance.condition, provenance=instance.provenance, created_at=0)
+        instance_records[record.instance_id] = record.model_dump()
+    scoped_set(db, campaign_id, target_wid, "world_template_snapshots", snapshots, commit=False)
+    scoped_set(db, campaign_id, target_wid, "world_content_instances", instance_records, commit=False)
+    rev = bump_revision(db, campaign_id, target_wid, commit=commit)
 
     return {
         "campaign_id": campaign_id,
@@ -219,3 +254,135 @@ def compile_blueprint_to_session(
         "summary": blueprint.safe_summary(),
         "live_calls_used": int(blueprint.metadata.get("live_calls_used", 0)),
     }
+
+
+def project_blueprint_to_kg(
+    blueprint: WorldBlueprint,
+    memory_hub: Any,
+    *,
+    campaign_id: str,
+) -> tuple[int, int]:
+    """Project a compiled world's living entities into ``dnd:world:<world_id>`` (zero ``dnd:catalog``)."""
+    from .memory.contracts import HUB_NAMESPACE, KGEdgeContract, NodeType, RelationType, world_namespace
+
+    wid = blueprint.world_id
+    w_ns = world_namespace(wid)
+    world_key = f"world:{wid}"
+    world_label = f"World: {blueprint.name}"
+    edges: list[KGEdgeContract] = [
+        KGEdgeContract(
+            subject_key="hub:dnd",
+            subject_label="dnd hub",
+            subject_type=NodeType.HUB,
+            relation=RelationType.HAS_WORLD,
+            object_key=world_key,
+            object_label=world_label,
+            object_type=NodeType.WORLD,
+            namespace=HUB_NAMESPACE,
+            source_document="world_seed",
+        )
+    ]
+
+    loc_names = {l.location_id: l.name for l in blueprint.locations}
+    fac_names = {f.faction_id: f.name for f in blueprint.factions}
+    fac_by_id = {f.faction_id: f for f in blueprint.factions}
+
+    for fac in blueprint.factions:
+        edges.append(
+            KGEdgeContract(
+                subject_key=world_key,
+                subject_label=world_label,
+                subject_type=NodeType.WORLD,
+                relation=RelationType.HAS_FACTION,
+                object_key=f"faction:{fac.faction_id}",
+                object_label=fac.name,
+                object_type=NodeType.FACTION,
+                namespace=w_ns,
+                source_document="world_seed",
+                properties={"goal": fac.goal},
+            )
+        )
+    for actor in blueprint.actors:
+        edges.append(
+            KGEdgeContract(
+                subject_key=world_key,
+                subject_label=world_label,
+                subject_type=NodeType.WORLD,
+                relation=RelationType.HAS_NPC,
+                object_key=f"npc:{actor.actor_id}",
+                object_label=actor.name,
+                object_type=NodeType.NPC,
+                namespace=w_ns,
+                source_document="world_seed",
+                properties={
+                    "role": actor.role,
+                    "location": loc_names.get(actor.location_id, ""),
+                    "faction": fac_names.get(actor.faction_id, ""),
+                },
+            )
+        )
+        fac = fac_by_id.get(actor.faction_id)
+        if fac is not None:
+            edges.append(
+                KGEdgeContract(
+                    subject_key=f"npc:{actor.actor_id}",
+                    subject_label=actor.name,
+                    subject_type=NodeType.NPC,
+                    relation=RelationType.MEMBER_OF,
+                    object_key=f"faction:{fac.faction_id}",
+                    object_label=fac.name,
+                    object_type=NodeType.FACTION,
+                    namespace=w_ns,
+                    source_document="world_seed",
+                )
+            )
+    for mer in blueprint.merchants:
+        edges.append(
+            KGEdgeContract(
+                subject_key=world_key,
+                subject_label=world_label,
+                subject_type=NodeType.WORLD,
+                relation=RelationType.HAS_NPC,
+                object_key=f"merchant:{mer.merchant_id}",
+                object_label=mer.name,
+                object_type=NodeType.NPC,
+                namespace=w_ns,
+                source_document="world_seed",
+                properties={"role": "Merchant", "location": loc_names.get(mer.location_id, "")},
+            )
+        )
+    for q in blueprint.quests:
+        edges.append(
+            KGEdgeContract(
+                subject_key=world_key,
+                subject_label=world_label,
+                subject_type=NodeType.WORLD,
+                relation=RelationType.HAS_QUEST,
+                object_key=f"quest:{q.quest_id}",
+                object_label=q.title,
+                object_type=NodeType.QUEST,
+                namespace=w_ns,
+                source_document="world_seed",
+                properties={"kind": q.kind},
+            )
+        )
+    for cr in blueprint.creature_templates:
+        edges.append(
+            KGEdgeContract(
+                subject_key=world_key,
+                subject_label=world_label,
+                subject_type=NodeType.WORLD,
+                relation=RelationType.INVOLVES,
+                object_key=f"creature:{cr.template_id}",
+                object_label=cr.name,
+                object_type=NodeType.MONSTER,
+                namespace=w_ns,
+                source_document="world_seed",
+                properties={"threat_level": cr.threat_level, "hp": cr.hp, "ac": cr.ac},
+            )
+        )
+
+    return memory_hub.ingest_contract_edges(
+        edges,
+        export_namespaces=[HUB_NAMESPACE, w_ns, f"dnd:campaign:{campaign_id}"],
+    )

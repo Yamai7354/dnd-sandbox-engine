@@ -27,9 +27,11 @@ REST = "stoneglass:rest"
 class StoneglassProgress(BaseModel):
     ledger_found: bool = False
     signal_found: bool = False
-    creature_hp: int | None = None
+    creature_hp: int | None = None  # legacy save compatibility; actor HP is authoritative
+    creature_actor_id: str = ""
     creature_status: str = "guarding"
     rounds: int = 0
+    known_recipes: list[str] = Field(default_factory=list)
     receipts: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
@@ -38,20 +40,60 @@ def _card(id, kind, title, description, actions=(), **extra):
             "actions": [{"id": key, "label": label} for key, label in actions], **extra}
 
 
+def prepare_local_creatures(location, progress, living, blueprint):
+    """Stage local materialization; GET callers operate on disposable loaded state."""
+    from .ecology import materialize_local_creatures, resolve_linked_creature, hydrate_ecology_metadata
+    hydrate_ecology_metadata(living, blueprint)
+    guardian = next((c for c in blueprint.get("creature_templates",[]) if c["name"] == "Brinecrawler"), None)
+    is_opening = blueprint.get("metadata",{}).get("starter_id") == "open_road"
+    if not is_opening or not guardian:
+        return materialize_local_creatures(living, blueprint, location)
+    sid = guardian["template_id"]
+    quest = next((q for q in living.quest_records if q.title == "The Missing Ships"),None)
+    active = quest is not None and quest.status == "active"
+    existing = next((a for a in living.npc_actors if a.npc_id == progress.creature_actor_id),None)
+    if progress.creature_actor_id and existing is None and progress.creature_status == "guarding":
+        progress.creature_actor_id = ""  # legacy undo without the companion progress snapshot
+    if location == PIER and not progress.creature_actor_id and (active or progress.creature_status != "guarding"):
+        # Old saves carry encounter HP/status but no real linked actor. Migrate once.
+        initial = materialize_local_creatures(living,blueprint,location)
+        existing = next((a for a in living.npc_actors if a.species_id == sid and a.location == location and a.creature_state == "resident"),None)
+        if existing:
+            progress.creature_actor_id = existing.npc_id
+            if progress.creature_hp is not None:
+                existing.creature_hp = min(existing.creature_max_hp or guardian["hp"],max(0,progress.creature_hp))
+            if progress.creature_status in ("defeated","fled","distracted"):
+                resolve_linked_creature(living,existing,progress.creature_status)
+        elif progress.creature_status == "guarding":
+            progress.creature_status = "absent"
+        return initial
+    if existing and existing.creature_state == "scarcity_lost" and progress.creature_status == "guarding":
+        progress.creature_status = "absent"
+    # The quest guardian is a specific individual, not a respawning template card.
+    return materialize_local_creatures(living,blueprint,location,exclude_species=frozenset({sid}))
+
+
 def scene_entities(location: str, progress: StoneglassProgress, living: WorldSimulationState,
                    blueprint: dict, merchants: dict[str, Merchant], dead: bool = False):
     quest = next((q for q in living.quest_records if q.title == "The Missing Ships"), None)
-    active = quest is not None and quest.status == "active"
+    is_stoneglass = blueprint.get("metadata", {}).get("starter_id") == "open_road"
+    active = is_stoneglass and quest is not None and quest.status == "active"
     cards = []
     for actor in living.npc_actors:
         if actor.status != "active" or actor.location != location:
+            continue
+        if actor.species_id or actor.role.startswith("creature:"):
+            if is_stoneglass and actor.species_id == next((c["template_id"] for c in blueprint.get("creature_templates",[]) if c["name"] == "Brinecrawler"), ""):
+                continue
+            cards.append(_card(actor.npc_id, "creature", actor.name, "A creature in its habitat.",
+                               [("observe","Observe")], species_id=actor.species_id, hp=actor.creature_hp, max_hp=actor.creature_max_hp))
             continue
         actions = [("talk", "Speak")]
         if actor.name == "Mara Kell" and active and progress.ledger_found and progress.signal_found:
             actions.append(("report", "Present evidence"))
         cards.append(_card(actor.npc_id, "npc", actor.name, actor.role, actions,
                            relationship=actor.relationships.get("player", 0)))
-    if location == HARBOR:
+    if is_stoneglass and location == HARBOR:
         if active:
             cards.append(_card(LEDGER, "clue", "Shipping ledger",
                                "A weathered book rests on the dockmaster's desk.",
@@ -59,15 +101,15 @@ def scene_entities(location: str, progress: StoneglassProgress, living: WorldSim
                                discovered=progress.ledger_found))
         cards.append(_card(REST, "rest", "Harbor shelter", "A dry bench away from the sea wind.",
                            [("rest", "Rest · 1 hour")]))
-    if location == PIER and active:
+    if is_stoneglass and location == PIER and active:
         creature = next((c for c in blueprint.get("creature_templates", []) if c["name"] == "Brinecrawler"), None)
-        if creature and progress.creature_status == "guarding":
-            cards.append(_card(creature["template_id"], "creature", creature["name"],
+        guardian = next((a for a in living.npc_actors if a.npc_id == progress.creature_actor_id and a.status == "active"),None)
+        if creature and guardian and progress.creature_status == "guarding":
+            cards.append(_card(guardian.npc_id, "creature", guardian.name,
                                "A shell-armored coastal beast guards the lighthouse steps.",
                                [("attack", "Attack"), ("distract", "Distract")],
-                               hp=progress.creature_hp if progress.creature_hp is not None else creature["hp"],
-                               max_hp=creature["hp"]))
-        if progress.creature_status != "guarding":
+                               species_id=guardian.species_id, hp=guardian.creature_hp, max_hp=guardian.creature_max_hp))
+        if progress.creature_status != "guarding" or not guardian:
             cards.append(_card(SIGNAL, "clue", "Broken signal mechanism",
                                "A brass fitting lies among the wet stones.",
                                [] if progress.signal_found else [("inspect", "Examine")],
@@ -81,6 +123,12 @@ def scene_entities(location: str, progress: StoneglassProgress, living: WorldSim
                                       "stock": item.stock, "category": item.item_category,
                                       "damage_dice": item.damage_dice, "stat_modifiers": item.stat_modifiers}
                                      for item in m.listings]))
+    if is_stoneglass and location == MARKET:
+        for recipe in blueprint.get("metadata", {}).get("crafting_recipes", []):
+            rid = recipe["recipe_id"]
+            known = rid in progress.known_recipes
+            cards.append(_card(rid, "workbench", recipe["name"], "Requires salt-cured timber, waxed linen and a craft knife.",
+                               [("craft", "Craft")] if known else [("learn_recipe", "Learn recipe")]))
     if dead:
         for card in cards:
             card["actions"] = []
@@ -114,7 +162,7 @@ def interact(*, entity: dict, action: str, progress: StoneglassProgress, living:
         raise ValueError("This interaction is not available.")
     if action == "talk":
         actor = next(a for a in living.npc_actors if a.npc_id == id)
-        if actor.name == "Mara Kell":
+        if blueprint.get("metadata", {}).get("starter_id") == "open_road" and actor.name == "Mara Kell":
             text = 'Mara lowers her voice. "All three ships sailed after the lamp stopped burning. Look at the ledger, then follow the pier. Something is wrong at the lighthouse."'
             if next((q.status for q in living.quest_records if q.title == "The Missing Ships"), "") == "resolved":
                 text = 'Mara watches the open water. "The ships are being accounted for. You did well. Where will you go next?"'
@@ -131,12 +179,23 @@ def interact(*, entity: dict, action: str, progress: StoneglassProgress, living:
         progress.signal_found = True
         text = "The brass signal fitting has been cut cleanly, not broken by the weather. A false signal mark is scratched into its side. Someone deliberately misdirected the ships."
         return Interaction(title, text, fact=(SIGNAL, text)), gold
+    if action == "observe" and entity["kind"] == "creature":
+        actor = next((a for a in living.npc_actors if a.npc_id == id and a.status == "active"),None)
+        if actor is None:
+            raise ValueError("Creature no longer present.")
+        return Interaction(title,f"You observe {actor.name} in its habitat.",minutes=2,category="discovery"),gold
     if action in ("attack", "distract"):
-        creature = next(c for c in blueprint["creature_templates"] if c["template_id"] == id)
+        from .ecology import creature_context, choose_creature_action, resolve_linked_creature
+        actor = next((a for a in living.npc_actors if a.npc_id == id and a.status == "active"),None)
+        if actor is None or actor.npc_id != progress.creature_actor_id:
+            raise ValueError("Creature no longer present.")
+        creature = next(c for c in blueprint["creature_templates"] if c["template_id"] == actor.species_id)
+        # Encounter reflex owns this creature's response for this committed two-minute tick.
+        actor.last_acted_time = living.world_time + 2
         progress.rounds += 1
         rng = random.Random(f'{living.rng_seed}:stoneglass:{progress.rounds}')
         roll = rng.randint(1, 20)
-        hp = progress.creature_hp if progress.creature_hp is not None else creature["hp"]
+        hp = actor.creature_hp if actor.creature_hp is not None else creature["hp"]
         attrs = character.get("attributes", {})
         if action == "attack":
             weapon = inventory.equipped.get("main_hand")
@@ -145,9 +204,10 @@ def interact(*, entity: dict, action: str, progress: StoneglassProgress, living:
             if total >= creature["ac"] or roll == 20:
                 damage = max(1, _dice(rng, weapon.damage_dice if weapon else "1d4") + bonus)
                 hp = max(0, hp - damage)
-                text = f"Your strike hits the brinecrawler for {damage} damage."
+                text = f"Your strike hits the brinecrawler for {damage} damage (HP {hp}/{creature['hp']})."
             else:
-                text = "Your strike glances off the brinecrawler's shell."
+                text = f"Your strike glances off the brinecrawler's shell (miss vs AC {creature['ac']}, HP {hp}/{creature['hp']})."
+            actor.creature_hp = hp
             progress.creature_hp = hp
             if hp == 0:
                 result, updated, gold = resolve_encounter(
@@ -156,6 +216,8 @@ def interact(*, entity: dict, action: str, progress: StoneglassProgress, living:
                     resolved_encounter_ids=resolved_ids, xp_reward=creature["xp_reward"])
                 character.update(updated)
                 progress.creature_status = "defeated"
+                actor.next_action = "hold"
+                resolve_linked_creature(living,actor,"defeated")
                 text += f" The path is clear. (+{result.xp_awarded} XP)"
                 return Interaction(title, text, minutes=2, category="consequence", roll=f"d20 {roll} + {bonus} = {total}"), gold
         else:
@@ -163,9 +225,26 @@ def interact(*, entity: dict, action: str, progress: StoneglassProgress, living:
             total = roll + bonus
             if total >= 11:
                 progress.creature_status = "distracted"
+                actor.next_action = "investigate"
+                resolve_linked_creature(living,actor,"distracted")
                 text = "You toss a loose piece of driftwood across the wet stones. The brinecrawler pursues it into a tidepool, leaving the steps clear."
                 return Interaction(title, text, minutes=2, category="consequence", roll=f"d20 {roll} + {bonus} = {total}"), gold
             text = "The creature ignores the distraction and snaps toward you."
+        context = creature_context(living,actor)
+        if context is None:
+            raise ValueError("Creature population missing.")
+        context.update(intruder_present=True,intruder_hostile=action == "attack")
+        behavior = choose_creature_action(context)
+        actor.next_action = behavior
+        if behavior == "flee":
+            progress.creature_status = "fled"
+            resolve_linked_creature(living,actor,"fled")
+            result, updated, gold = resolve_encounter(encounter_id=f"stoneglass:{id}", mode="structured", outcome="victory",
+                character=character, inventory=inventory, player_gold=gold, resolved_encounter_ids=resolved_ids, xp_reward=creature["xp_reward"])
+            character.update(updated)
+            return Interaction(title, text + f" The wounded creature retreats into the tidepool. The path is clear. (+{result.xp_awarded} XP)", minutes=2, category="consequence", roll=f"d20 {roll} + {bonus} = {total}"), gold
+        if behavior in ("forage", "investigate") or (behavior == "defend" and action != "attack"):
+            return Interaction(title, text + " It watches you without striking.", minutes=2, category="consequence"), gold
         counter = rng.randint(1, 20) + 2
         damage = 0
         armor = sum(i.stat_modifiers.get("ac", 0) for i in inventory.equipped.values() if i)
@@ -174,7 +253,32 @@ def interact(*, entity: dict, action: str, progress: StoneglassProgress, living:
             character["hp"] = max(0, character["hp"] - damage)
             character["dead"] = character["hp"] == 0
         text += f" It retaliates — {damage} HP lost." if damage else " You avoid its counterattack."
-        return Interaction(title, text, minutes=2, category="consequence", roll=f"d20 {roll} + {bonus} = {total}"), gold
+        return Interaction(title, text, minutes=2, category="consequence", roll=f"d20 {roll} + {bonus} = {total} vs AC {creature['ac']}"), gold
+    if action in ("learn_recipe", "craft"):
+        from .ecology import CraftingRecipe, craft_item_checked
+        from .mechanics.inventory import InventoryItem
+        recipe = CraftingRecipe.model_validate(next(r for r in blueprint["metadata"]["crafting_recipes"] if r["recipe_id"] == id))
+        if action == "learn_recipe":
+            if id not in progress.known_recipes:
+                progress.known_recipes.append(id)
+            return Interaction(title, "You study the workbench instructions and learn the recipe."), gold
+        materials = {}
+        for item in inventory.items:
+            if item.template_id and item.provenance.startswith("purchase:") and not item.equipped:
+                materials[item.template_id] = materials.get(item.template_id, 0) + 1
+        result = craft_item_checked(recipe, known_recipes=set(progress.known_recipes), inventory_materials=materials, owned_tools=set(materials))
+        if not result["ok"]:
+            raise ValueError(result["reason"])
+        for mat_id, qty in recipe.required_materials.items():
+            candidates = [i for i in inventory.items if i.template_id == mat_id and i.provenance.startswith("purchase:") and not i.equipped]
+            for item in candidates[:qty]:
+                inventory.remove_item(item.id)
+        output = InventoryItem(id=f"crafted:{event_id}", name=recipe.output_item_name, item_category=recipe.output_category,
+                               provenance=f"crafted:{recipe.recipe_id}", weight=0.5)
+        added = inventory.add_item(output)
+        if not added.get("success"):
+            raise ValueError(added.get("reason", "Inventory capacity exceeded"))
+        return Interaction(title, f"You craft {output.name}, consuming the required materials.", minutes=10, category="consequence"), gold
     if action == "report":
         if not transition_quest(living, "The Missing Ships", "resolved", cause_event_id=event_id):
             raise ValueError("The quest is no longer active.")

@@ -117,7 +117,7 @@ def perceive_event(
     claim = SubjectiveClaim(
         owner_actor_id=profile.actor_id,
         subject_id=event.affected_entities[0] if event.affected_entities else event.event_id,
-        statement=event.title,
+        statement=f"{event.title}: observed {event.interaction_kind} interaction" if event.interaction_kind else event.title,
         source_kind="direct",
         source_event_id=event.event_id,
         confidence=0.95,
@@ -209,8 +209,12 @@ class DeterministicActorReasoner:
             latest = beliefs[-1]["statement"]
             if "shortage" in latest.lower() or "stolen" in latest.lower() or "attack" in latest.lower():
                 return {"action": "investigate_claim", "reason": latest, "source": "deterministic"}
+        if actor_ctx.get("ecology") and needs.get("resources",0) >= 0.5:
+            from ..ecology import choose_creature_action
+            return {"action":choose_creature_action(actor_ctx["ecology"]),"reason":"ecological_need","source":"deterministic"}
         if goals:
-            return {"action": "pursue_goal", "reason": goals[0], "source": "deterministic"}
+            from ..living_world import choose_goal_action
+            return {"action": choose_goal_action(goals, int(actor_ctx.get("resources", 1))), "reason": goals[0], "source": "deterministic"}
         return {"action": "hold", "reason": "low_pressure", "source": "deterministic"}
 
 
@@ -231,7 +235,7 @@ class ModelRouterActorReasoner:
         import json
 
         prompt = (
-            "Choose one concise JSON action object {\"action\": str, \"reason\": str} "
+            "Choose one action from hold, gather_resources, scheme, investigate, patrol, pursue_goal, seek_safety, investigate_claim, forage, defend, flee, attack. Return concise JSON action object {\"action\": str, \"reason\": str} "
             f"for actor context (pressure={pressure}):\n{json.dumps(actor_ctx)}"
         )
         raw = await self._router.generate_text(

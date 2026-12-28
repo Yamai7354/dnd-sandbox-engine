@@ -5,7 +5,11 @@ world authoring and initialization subsystem; connect it to the existing
 living-world simulation. Keep the DM focused on dialogue, adjudication
 presentation and narration, not inventing authoritative world state.
 
-## Current baseline
+## Current integration update (2026-12-28)
+
+P11-P16 add fantasy constraints, guided creation drafts, world-aware heroes, authoring modes, ecology and template inheritance. The generator/launch fixes and acceptance evidence are documented in [P11-P16 remediation](reports/p11-p16-integration-remediation.md). The [living world runtime](living-world-runtime.md) is the actual integrated simulation path; the target architecture below remains a design history.
+
+## Historical baseline (P0-P3)
 
 DND-001–022 are marked Done in the existing backlog. The Phase 3 report
 records 47 isolated passing tests and a successful client build; this is

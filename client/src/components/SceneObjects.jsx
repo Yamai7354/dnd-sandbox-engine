@@ -36,7 +36,7 @@ export default function SceneObjects({revision, refreshKey, disabled, onInteract
         {scene.entities.map(e=>{const Icon=ICONS[e.kind]||Shield;return <button key={e.id} type="button" disabled={locked} className={'nearby-object'+(selected===e.id?' selected':'')+(e.kind==='creature'?' creature':'')} onClick={()=>setSelected(v=>v===e.id?null:e.id)} aria-expanded={selected===e.id}>
           <EntityArtwork className={'nearby-object-icon'+(e.art_digest?' illustrated':'')} digest={e.art_digest} name={e.title}><Icon size={24} strokeWidth={1.5}/></EntityArtwork>
           <span className="nearby-object-title">{e.title}</span>
-          <span className="nearby-object-meta">{e.kind==='npc'?e.description:e.kind==='creature'?'Hostile creature':e.discovered?'Examined':e.kind==='merchant'?'Merchant':e.kind==='rest'?'Shelter':'Something to inspect'}</span>
+          <span className="nearby-object-meta">{e.kind==='npc'?e.description:e.kind==='creature'?'Creature':e.discovered?'Examined':e.kind==='merchant'?'Merchant':e.kind==='rest'?'Shelter':e.kind==='workbench'?'Workbench':'Something to inspect'}</span>
           {e.hp!=null&&<span className="nearby-health"><span style={{width:100*e.hp/e.max_hp+'%'}}/></span>}
         </button>;})}
       </div>

@@ -1,6 +1,6 @@
 # Sandbox RPG implementation backlog
 
-Created 2026-12-26. DND-001–038 are marked Done in this index by Agy's reports. DND-039–062 are the next planned phases. See [World Genesis & Emergence](../world-genesis.md) and [Agent Governance & Autonomous Intelligence](../agent-governance.md).
+Created 2026-12-26; updated 2026-12-27. DND-001–062 are marked Done in this index based on prior reports. DND-063–090 are planned fantasy sandbox release phases. See [Fantasy sandbox release roadmap](../noesis-fantasy-roadmap.md), [World Genesis & Emergence](../world-genesis.md) and [Agent Governance & Autonomous Intelligence](../agent-governance.md). MSR is deferred and not a dependency.
 Source: [architecture](../architecture.md) and [sandbox readiness](../sandbox-readiness.md).
 Local Markdown backlog; no Jira/Linear issue creation or external calls.
 
@@ -10,7 +10,7 @@ An original, persistent narrative sandbox where free-form player decisions produ
 
 ## Execution rules
 
-- Start with DND-001; run each acceptance suite against isolated fixtures. Never mutate a live save during tests.
+- Resume with DND-063 for new work; run each acceptance suite against isolated fixtures. Prior Done tickets are historical, not new implementation requests. Never mutate a live save during tests.
 - Keep a single-player, turn/time-driven first release; no always-on simulation or multiplayer networking requirement.
 - Reuse configured services; mock inference for automated acceptance, do not add model calls or cost without explicit approval.
 - Fail visibly, preserve player data, keep private world details out of player payloads, and update docs as features land.
@@ -137,6 +137,64 @@ An original, persistent narrative sandbox where free-form player decisions produ
 | [DND-061](DND-061.md) | Run top-down agent and cognition ablations | P1 | DND-060 | Done |
 | [DND-062](DND-062.md) | Prepare opt-in live playtest and operating handoff | P1 | DND-060, DND-061 | Done |
 
+### P11 Fantasy Content and Genesis
+
+| Ticket | Title | Priority | Dependencies | Status |
+| --- | --- | --- | --- | --- |
+| [DND-063](DND-063.md) | Establish fantasy release baseline and mutation audit | P0 | DND-060, DND-062 | In progress |
+| [DND-064](DND-064.md) | Extend shared fantasy catalog and typed question taxonomy | P0 | DND-063 | In progress |
+| [DND-065](DND-065.md) | Implement world-specific template inheritance and isolated content instances | P0 | DND-064 | In progress |
+| [DND-066](DND-066.md) | Define structured fantasy world constraints and genre templates | P0 | DND-063, DND-065 | In progress |
+| [DND-067](DND-067.md) | Connect catalog selection and approved world specs to staged Genesis | P0 | DND-065, DND-066 | In progress |
+
+### P12 Guided World and Character Creation
+
+| Ticket | Title | Priority | Dependencies | Status |
+| --- | --- | --- | --- | --- |
+| [DND-068](DND-068.md) | Create persistent adaptive creation draft and genre branch flow | P0 | DND-066, DND-067 | In progress |
+| [DND-069](DND-069.md) | Implement catalog-driven question selection and creative assistance | P0 | DND-064, DND-068 | In progress |
+| [DND-070](DND-070.md) | Accept lore Markdown, typed descriptions and optional existing speech input | P1 | DND-068, DND-069 | In progress |
+| [DND-071](DND-071.md) | Review approved world plan and create atomically | P0 | DND-067, DND-069, DND-070 | In progress |
+| [DND-072](DND-072.md) | Guide world-aware hero creation and launch | P0 | DND-071 | In progress |
+
+### P13 Intelligent Living World
+
+| Ticket | Title | Priority | Dependencies | Status |
+| --- | --- | --- | --- | --- |
+| [DND-073](DND-073.md) | Give creatures ecological identity and population constraints | P0 | DND-065, DND-067 | In progress |
+| [DND-074](DND-074.md) | Integrate persistent intelligent NPC and creature behavior into play | P0 | DND-063, DND-073 | In progress |
+| [DND-075](DND-075.md) | Unify activities, encounter actions and conditional interactions | P0 | DND-074 | In progress |
+| [DND-076](DND-076.md) | Connect regional resources, factions, equipment and crafting | P1 | DND-065, DND-073, DND-075 | In progress |
+| [DND-077](DND-077.md) | Prove living Stoneglass ecological and social divergence | P0 | DND-074, DND-075, DND-076 | In progress |
+
+### P14 Continuous World Authoring
+
+| Ticket | Title | Priority | Dependencies | Status |
+| --- | --- | --- | --- | --- |
+| [DND-078](DND-078.md) | Add explicit player versus world-author creation modes | P0 | DND-065, DND-067, DND-074 | In progress |
+| [DND-079](DND-079.md) | Harden canon materialization and validated historical supersession | P0 | DND-078 | In progress |
+| [DND-080](DND-080.md) | Consolidate host-owned feature-switch manifests and branch-safe changes | P0 | DND-063, DND-079 | In progress |
+
+### P15 Stoneglass Presentation and Gameplay Polish
+
+| Ticket | Title | Priority | Dependencies | Status |
+| --- | --- | --- | --- | --- |
+| [DND-081](DND-081.md) | Bind art to canonical location, NPC, creature and inventory identities | P0 | DND-065, DND-072 | In progress |
+| [DND-082](DND-082.md) | Polish immersive short-form scene reader and optional guidance | P0 | DND-072, DND-077, DND-081 | In progress |
+| [DND-083](DND-083.md) | Polish tangible inventory, shop and encounter interaction panels | P0 | DND-075, DND-076, DND-081 | In progress |
+| [DND-084](DND-084.md) | Add optional original ambient sound and restrained transitions | P1 | DND-081, DND-082 | In progress |
+| [DND-085](DND-085.md) | Verify accessible mobile and desktop game navigation | P0 | DND-082, DND-083, DND-084 | In progress |
+| [DND-086](DND-086.md) | Deliver isolated Stoneglass release-candidate gameplay run | P0 | DND-077, DND-080, DND-085 | In progress |
+
+### P16 Starter Expansion and Friend-ready Release
+
+| Ticket | Title | Priority | Dependencies | Status |
+| --- | --- | --- | --- | --- |
+| [DND-087](DND-087.md) | Build reusable starter adventure registry and one additional fantasy starter | P1 | DND-067, DND-072, DND-086 | In progress |
+| [DND-088](DND-088.md) | Plan and progressively enable remaining starter adventures | P1 | DND-087 | In progress |
+| [DND-089](DND-089.md) | Run full release regressions and top-down verification | P0 | DND-086 | In progress |
+| [DND-090](DND-090.md) | Prepare friend-ready launch and opt-in live playtest | P0 | DND-089 | In progress |
+
 ## Phase exit gates
 
 - **Foundation:** isolated data/test harness; actions, rolls, restore/reset and memory consistency verified.
@@ -152,9 +210,16 @@ An original, persistent narrative sandbox where free-form player decisions produ
 - **Emergent Integration:** player actions, world developments and generated opportunities diverge coherently across saves.
 - **Evaluation:** integrated test/replay and ablations, with live inference separately authorized and reported.
 
+- **P11:** fantasy catalog constraints, inherited templates and deterministic compile verified.
+- **P12:** guided standard/custom/random creation and hero validation complete.
+- **P13:** intelligent inhabitants and resource/ecological consequences verified in Stoneglass.
+- **P14:** authoring, canon and switch boundaries enforced.
+- **P15:** polished Stoneglass playable release candidate with browser validation.
+- **P16:** follow-on starter expansion and friend-ready handoff; DND-089/090 may run after DND-086 before optional DND-087/088.
+
 ## Suggested showcase cut
 
-Prioritize DND-001 through DND-018 and DND-021 for the living-world demo. DND-019/020 add broader game mechanics; DND-022 is the full release gate. DND-021 deliberately does not depend on tactical combat or trade so the living-world experience can be evaluated first.
+Prioritize the existing Stoneglass opening and DND-063–086 plus DND-089/090 for the friend-ready release; additional starters DND-087/088 are expansion, not a blocker. Live inference is optional and remains unverified until explicitly authorized and performed.
 
 ## Dependency flow
 
@@ -175,4 +240,11 @@ flowchart LR
     A7 --> A8[Individual Intelligence 053-056]
     A8 --> A9[Emergent Integration 057-059]
     A9 --> A10[Evaluation 060-062]
+    A10 --> P11[Fantasy content 063-067]
+    P11 --> P12[Guided creation 068-072]
+    P12 --> P13[Intelligent world 073-077]
+    P13 --> P14[Authoring 078-080]
+    P14 --> P15[Stoneglass polish 081-086]
+    P15 --> P16[Optional starter expansion 087-088]
+    P15 --> REL[Release verification 089-090]
 ```

@@ -1,7 +1,28 @@
 # Repository & API Map
 
-Map of tracked implementation at `c5170c1`. Runtime data, secrets,
+Historical source map at `c5170c1`, supplemented by the current integration below. Runtime data, secrets,
 virtualenvs and build outputs are deliberately excluded.
+
+## Current integration additions (2026-12-28)
+
+| Source | Responsibility |
+| --- | --- |
+| core/action_intents.py | Explicit affordance and destination resolution |
+| core/architecture_observer.py | Request-scoped execution anchors and audit status |
+| core/ecology.py | Aggregate ecology, local materialization and linked lifecycle |
+| core/governance/ | Cognition, authority, scheduling, gateway and outbox |
+| core/world_creation_draft.py, core/fantasy_constraints.py | Guided creation and explicit fantasy constraints |
+| core/world_aware_hero.py, core/template_inheritance.py | World-aware hero and template resolution |
+| core/authoring_modes.py, core/switch_manifest.py | Authoring modes and system switch definitions |
+| core/stoneglass.py, core/starter_adventures.py | Local affordances and deterministic starter compilation |
+| client/src/components/ArchitectureInspector.jsx, EcologyInspector.jsx | Observed path and population/individual diagnostics |
+| client/src/components/IntelligenceDiagnostics.jsx | Governance diagnostics |
+| client/src/components/WorldCreatorPanel.jsx, SceneObjects.jsx, LaunchMenu.jsx | Creation, scene interactions and starter navigation |
+
+Current routes include GET /api/v2/diagnostics/architecture, GET /api/v2/scene/objects,
+POST /api/v2/scene/interact, POST /api/v2/travel, and POST /api/v2/dm/turn/stream.
+See [architecture](architecture.md) for the current execution topology and
+[player actions](player-action-resolution.md) for shared transaction semantics.
 
 ## Source tree
 

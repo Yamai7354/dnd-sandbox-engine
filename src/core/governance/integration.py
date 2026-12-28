@@ -10,7 +10,19 @@ from committed world events via ``BoundedEventDispatcher`` — never bypassed by
 
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Any
+
+
+def _safe_proposal_id(raw: str) -> str:
+    """Keep proposal IDs deterministic and strictly within Proposal's 96-char regex."""
+    cleaned = re.sub(r"[^a-zA-Z0-9_.:-]+", "_", str(raw or "P")).strip("_.:-") or "P"
+    if len(cleaned) <= 92 and cleaned[0].isalnum():
+        return cleaned
+    digest = hashlib.sha256(str(raw).encode("utf-8")).hexdigest()[:16]
+    prefix = cleaned[:64] if cleaned[0].isalnum() else f"P-{cleaned[:62]}"
+    return f"{prefix}-{digest}"
 
 from ..living_world import (
     FactionState,
@@ -19,6 +31,10 @@ from ..living_world import (
     WorldSimulationState,
     load_living_world,
     save_living_world,
+    propose_npc_action,
+    faction_already_acted,
+    select_faction_operation,
+    governed_epoch_allowed,
 )
 from ..session_store import (
     bump_branch_generation,
@@ -160,7 +176,7 @@ class NoesisGovernanceRuntime:
             allowed_commands=contract.allowed_commands,
             max_calls=contract.max_calls_per_run,
             max_tokens=contract.max_tokens_per_run,
-            mode=self.switches.effective_mode(role.value),
+            mode=("disabled" if role in (AgentRole.ACTOR, AgentRole.FACTION) and self.switches.autonomous_owner(role.value) == "baseline" and self.switches.can_mutate(role.value) else self.switches.effective_mode(role.value)),
         )
 
     async def submit_via_mar_async(
@@ -229,7 +245,7 @@ class NoesisGovernanceRuntime:
                     )
                 ):
                     return Proposal(
-                        proposal_id=f"P-DISC-{q.quest_id}-{event.event_id}",
+                        proposal_id=_safe_proposal_id(f"P-DISC-{q.quest_id}-{event.event_id}"),
                         command=CommandKind.TRANSITION_QUEST,
                         target_id=q.quest_id,
                         expected_revision=revision,
@@ -242,7 +258,7 @@ class NoesisGovernanceRuntime:
                 if self._is_meaningful_quest_event(event):
                     self.substitute.invoke("quest_propose", {"event_id": event.event_id, "title": event.title}, self.usage_ledger)
                     return Proposal(
-                        proposal_id=f"P-QST-{event.event_id}",
+                        proposal_id=_safe_proposal_id(f"P-QST-{event.event_id}"),
                         command=CommandKind.PROPOSE_QUEST,
                         target_id=qid,
                         expected_revision=revision,
@@ -262,11 +278,13 @@ class NoesisGovernanceRuntime:
             if fac is None:
                 return None
             # Advance an existing active operation if one exists.
-            active_op = next((o for o in fac.operations if o.status == "active"), None)
+            if faction_already_acted(fac, sim.world_time):
+                return None
+            active_op = select_faction_operation(fac, sim.world_time)
             if active_op is not None:
                 self.substitute.invoke("faction_advance", {"faction_id": fac.faction_id, "op_id": active_op.op_id}, self.usage_ledger)
                 return Proposal(
-                    proposal_id=f"P-FADV-{fac.faction_id}-{active_op.op_id}-{event.event_id}",
+                    proposal_id=_safe_proposal_id(f"P-FADV-{fac.faction_id}-{active_op.op_id}-{event.event_id}"),
                     command=CommandKind.ADVANCE_OPERATION,
                     target_id=fac.faction_id,
                     expected_revision=revision,
@@ -274,7 +292,7 @@ class NoesisGovernanceRuntime:
                     payload={"op_id": active_op.op_id, "progress_delta": 1},
                 )
             # Otherwise start a new resource-constrained operation if resources allow.
-            if fac.resources >= 1 and not any(o.op_id == f"op_{fac.faction_id}_{event.event_id}" for o in fac.operations):
+            if not any(o.status == "paused" for o in fac.operations) and fac.resources >= 3 and not any(o.op_id == f"op_{fac.faction_id}_{event.event_id}" for o in fac.operations):
                 self.substitute.invoke("faction_op", {"faction_id": fac.faction_id, "event_id": event.event_id}, self.usage_ledger)
                 payload: dict[str, Any] = {
                     "op_id": f"op_{fac.faction_id}_{event.event_id}",
@@ -286,7 +304,7 @@ class NoesisGovernanceRuntime:
                 if "scarce_item_id" in (event.title + " " + event.detail).lower() or "beacon" in (event.title + " " + event.detail).lower():
                     payload["scarce_item_id"] = "beacon_core"
                 return Proposal(
-                    proposal_id=f"P-FOP-{fac.faction_id}-{event.event_id}",
+                    proposal_id=_safe_proposal_id(f"P-FOP-{fac.faction_id}-{event.event_id}"),
                     command=CommandKind.PROPOSE_OPERATION,
                     target_id=fac.faction_id,
                     expected_revision=revision,
@@ -301,7 +319,7 @@ class NoesisGovernanceRuntime:
             if tid not in threads:
                 self.substitute.invoke("story_thread", {"event_id": event.event_id}, self.usage_ledger)
                 return Proposal(
-                    proposal_id=f"P-THR-{event.event_id}",
+                    proposal_id=_safe_proposal_id(f"P-THR-{event.event_id}"),
                     command=CommandKind.CREATE_STORY_THREAD,
                     target_id=tid,
                     expected_revision=revision,
@@ -326,10 +344,11 @@ class NoesisGovernanceRuntime:
         event: WorldEvent,
         *,
         world_time: int | None = None,
+        tick_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Async version of ``dispatch_committed_event`` for FastAPI endpoints."""
         return await self._dispatch_committed_event_impl(
-            db, campaign_id, world_id, event, world_time=world_time, use_async=True
+            db, campaign_id, world_id, event, world_time=world_time, use_async=True, tick_summary=tick_summary
         )
 
     def dispatch_committed_event(
@@ -367,6 +386,7 @@ class NoesisGovernanceRuntime:
         *,
         world_time: int | None = None,
         use_async: bool = True,
+        tick_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.switches.mode == "disabled":
             return {"enabled": False, "mode": "disabled", "event_id": event.event_id}
@@ -378,19 +398,62 @@ class NoesisGovernanceRuntime:
         sim = load_living_world(db, campaign_id, world_id)
         eff_time = sim.world_time if world_time is None else world_time
 
+        from ..architecture_observer import observe
+
+        owners = {role: self.switches.autonomous_owner(role) for role in ("actor", "faction")}
+        # A switch change during an awaited turn must not give a second owner the same tick.
+        for role in owners:
+            if not governed_epoch_allowed(sim, role) or (tick_summary and tick_summary.get(f"{role}_owner") == "baseline"):
+                owners[role] = "baseline"
+        excluded_roles = frozenset(AgentRole(role) for role, owner in owners.items()
+                                   if owner == "baseline" and self.switches.effective_mode(role) != "shadow")
+        unavailable = frozenset(
+            [(AgentRole.ACTOR, a.npc_id) for a in sim.npc_actors if a.status != "active" or a.last_acted_time >= sim.world_time]
+            + [(AgentRole.FACTION, f.faction_id) for f in sim.faction_states if faction_already_acted(f, sim.world_time)]
+        )
+        unavailable = frozenset(pair for pair in unavailable if self.switches.effective_mode(pair[0].value) != "shadow")
+        epoch = sim.autonomous_epoch
+        max_actor_jobs = (max(0, epoch.get("max_actors_per_tick", 8) - sum(a.last_acted_time == sim.world_time for a in sim.npc_actors))
+                          if epoch.get("world_time") == sim.world_time else None)
+        if tick_summary and not tick_summary.get("delta_minutes"):
+            max_actor_jobs = 0
+            unavailable = unavailable | frozenset((AgentRole.FACTION, f.faction_id) for f in sim.faction_states)
+        observe("authority", actor=owners["actor"], faction=owners["faction"], actor_cap=max_actor_jobs,
+                unavailable=len(unavailable))
+
+        from ..ecology import creature_context, choose_creature_action
+
         # 1. Actor cognition & perception pass (explicitly honors ablation switches)
         profiles = load_cognition_profiles(db, campaign_id, world_id)
         for actor in sim.npc_actors:
+            kind = actor.role.split(":",1)[1] if actor.role.startswith("creature:") else "humanoid"
+            if kind not in ("animal","intelligent_creature","humanoid"):
+                kind = "animal"
             if actor.npc_id not in profiles:
-                kind = "intelligent_creature" if "creature" in actor.role else "humanoid"
                 profiles[actor.npc_id] = migrate_npc_to_profile(actor, kind=kind)
+            elif actor.role.startswith("creature:"):
+                profiles[actor.npc_id].kind = kind
 
         subjective_claims_added = 0
         omniscient_exposures = 0
         subscribers: list[tuple[str, AgentRole, float]] = []
+        pressure_samples: list[dict[str, Any]] = []
 
         for actor in sim.npc_actors:
             prof = profiles[actor.npc_id]
+            # No posthumous perception or scheduling. A retreating target can retain its final encounter.
+            if actor.status != "active" and not (actor.creature_state == "retreated" and actor.npc_id in event.affected_entities):
+                continue
+            animal_context = creature_context(sim,actor) if actor.species_id else None
+            if actor.species_id and animal_context is None:
+                continue  # Orphaned member: never reason as though it were a humanoid.
+            if animal_context:
+                prof.needs["resources"] = animal_context["hunger"]
+                prof.needs["safety"] = max(1-animal_context["hp_ratio"], prof.needs.get("safety",0)*0.8)
+                if event.interaction_kind == "attack" and actor.npc_id in event.affected_entities:
+                    prof.needs["safety"] = max(0.9,prof.needs["safety"])
+                    if event.event_id not in prof.experience_refs and self.switches.use_subjective_knowledge:
+                        adapt_from_experience(prof,target_id="player",disposition_delta=-0.25,routine="avoid_player")
             new_ev = False
             if self.switches.use_subjective_knowledge:
                 claim = perceive_event(prof, actor.location, event, world_time=eff_time, use_subjective_knowledge=True)
@@ -409,14 +472,22 @@ class NoesisGovernanceRuntime:
                 prominent_threshold=self.switches.prominent_pressure_threshold,
                 adaptive=self.switches.use_adaptive_activation,
             )
-            if self.switches.effective_mode("actor") != "disabled":
+            pressure_samples.append({"actor_id": actor.npc_id, "pressure": pressure, "tier": prof.tier,
+                                     "new_evidence": new_ev, "needs": dict(prof.needs),
+                                     "mechanical_ability": dict(prof.mechanical_ability),
+                                     "belief_count": len(prof.beliefs.claims),
+                                     "experience_count": len(prof.experience_refs),
+                                     "routine_count": len(prof.learned_routines)})
+            if actor.status == "active" and self.switches.effective_mode("actor") != "disabled" and AgentRole.ACTOR not in excluded_roles:
                 subscribers.append((actor.npc_id, AgentRole.ACTOR, pressure))
+
+        observe("cognition", actors=len(sim.npc_actors), evaluated=len(pressure_samples), claims_added=subjective_claims_added, omniscient_exposures=omniscient_exposures, shadow=self.switches.mode == "shadow", linked_creatures=sum(bool(a.species_id) and a.status == "active" for a in sim.npc_actors), animal_profiles=sum(p.kind == "animal" for p in profiles.values()))
 
         # 2. Domain agent subscribers (gated by use_domain_coordination)
         if self.switches.use_domain_coordination:
             if self.switches.effective_mode("quest") != "disabled":
                 subscribers.append(("quest_mgr", AgentRole.QUEST, 0.75))
-            if self.switches.effective_mode("faction") != "disabled":
+            if self.switches.effective_mode("faction") != "disabled" and AgentRole.FACTION not in excluded_roles:
                 for fac in sim.faction_states:
                     subscribers.append((fac.faction_id, AgentRole.FACTION, 0.7))
             if self.switches.effective_mode("story") != "disabled":
@@ -436,13 +507,18 @@ class NoesisGovernanceRuntime:
             campaign_id,
             world_id,
             branch_generation=rec.branch_generation,
+            excluded_roles=excluded_roles, max_actor_jobs=max_actor_jobs, unavailable_entities=unavailable,
         )
+
+        observe("scheduler", queued=len(enqueued), selected=len(selected), deferred=len(deferred))
 
         # 3. Execute selected jobs independently through MAR -> Gateway (using each job's original event!)
         committed: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
         shadow_logged: list[str] = []
         actor_decisions: dict[str, str] = {}
+        comparisons: list[dict[str, Any]] = []
+        reasoning_counts = {"deterministic": 0, "model": 0}
         processed_event_ids: dict[str, str] = {}
 
         # Save initial cognition profiles before gateway commits so actor handlers can adapt them
@@ -471,25 +547,48 @@ class NoesisGovernanceRuntime:
                 prof = load_cognition_profiles(db, campaign_id, world_id).get(job.agent_id) or profiles.get(job.agent_id)
                 if prof is None:
                     continue
+                actor = next((a for a in fresh_sim.npc_actors if a.npc_id == job.agent_id), None)
+                if actor is None or actor.status != "active" or actor.last_acted_time >= fresh_sim.world_time:
+                    continue
+                baseline = propose_npc_action(actor, fresh_sim)["action"]
                 ctx_dict = build_actor_context(prof)
+                ctx_dict["resources"] = actor.resources
                 if not self.switches.use_subjective_knowledge:
                     ctx_dict["omniscient_event"] = job_event.title
-                if self.switches.enable_llm_reasoning and self.llm_reasoner is not None:
+                ecological = creature_context(fresh_sim,actor) if actor.species_id else None
+                if actor.species_id and ecological is None:
+                    continue
+                if ecological:
+                    # Use only the individual's local/targeted evidence; no omniscient intruder flag.
+                    direct = job_event.discoverable and (actor.npc_id in job_event.affected_entities or
+                             (job_event.location and job_event.location == actor.location))
+                    ecological.update(intruder_present=bool(direct and job_event.interaction_kind),
+                                      intruder_hostile=bool(direct and job_event.interaction_kind == "attack"))
+                    if prof.needs.get("safety",0) >= 0.8 and prof.dispositions.get("player",0) < 0 and direct:
+                        ecological["intruder_hostile"] = ecological["intruder_present"] = True
+                    ctx_dict["ecology"] = ecological
+                if ecological and (prof.kind == "animal" or ecological["hp_ratio"] <= 0.35):
+                    decision = {"action":choose_creature_action(ecological),"reason":"situated_ecological_needs"}
+                    reasoning_counts["deterministic"] += 1
+                elif self.switches.enable_llm_reasoning and self.llm_reasoner is not None:
                     decision = await self.llm_reasoner.reason_async(ctx_dict, job.base_pressure, usage_ledger=self.usage_ledger)
+                    reasoning_counts["model"] += 1
                 else:
                     decision = self.reasoner.reason(ctx_dict, job.base_pressure)
+                    reasoning_counts["deterministic"] += 1
                 action_name = str(decision.get("action") or "hold")
                 actor_decisions[job.agent_id] = action_name
+                comparisons.append({"role":"actor", "entity":job.agent_id, "baseline":baseline, "governed":action_name, "match":baseline == action_name})
                 payload: dict[str, Any] = {
                     "action": action_name,
                     "reason": str(decision.get("reason") or ""),
                 }
-                if job_event.kind == "player_action" and job.agent_id in job_event.affected_entities:
+                if job_event.kind == "player_action" and job.agent_id in job_event.affected_entities and not actor.species_id:
                     payload["disposition_target"] = "player"
                     payload["disposition_delta"] = 0.15
                     payload["routine"] = "cooperated_with_player"
                 proposal = Proposal(
-                    proposal_id=f"P-ACT-{job.agent_id}-{job_event.event_id}",
+                    proposal_id=_safe_proposal_id(f"P-ACT-{job.agent_id}-{job_event.event_id}"),
                     command=CommandKind.PROPOSE_ACTOR_ACTION,
                     target_id=job.agent_id,
                     expected_revision=fresh_rev,
@@ -505,6 +604,8 @@ class NoesisGovernanceRuntime:
                     assigned_entity_ids=frozenset({job.agent_id}),
                 )
                 res = await self.submit_via_mar_async(db, hctx, proposal)
+                comparisons[-1]["outcome"] = "committed" if res.get("accepted") else "rejected"
+                comparisons[-1]["reason"] = res.get("reason")
                 if res.get("accepted"):
                     committed.append({"role": job.role.value, "agent_id": job.agent_id, "proposal_id": proposal.proposal_id, "revision": res.get("revision")})
                 else:
@@ -513,7 +614,16 @@ class NoesisGovernanceRuntime:
 
             # Domain agent generates its own proposal from fresh canonical state & its original event
             proposal = self._propose_for_job(db, campaign_id, world_id, job, job_event, fresh_sim, fresh_rev)
+            if job.role == AgentRole.FACTION:
+                fac = next((f for f in fresh_sim.faction_states if f.faction_id == job.agent_id), None)
+                if fac:
+                    op = select_faction_operation(fac, fresh_sim.world_time)
+                    baseline = ("pause" if fac.resources < op.resource_cost else "advance") if op else "hold"
+                    governed = ("pause" if baseline == "pause" else "advance") if proposal and proposal.command == CommandKind.ADVANCE_OPERATION else ("launch" if proposal else "hold")
+                    comparisons.append({"role":"faction", "entity":job.agent_id, "baseline":baseline, "governed":governed, "match":baseline == governed})
             if proposal is None:
+                if job.role == AgentRole.FACTION and fac:
+                    comparisons[-1]["outcome"] = "no_proposal"
                 continue
 
             assigned = frozenset({job.agent_id}) if job.role == AgentRole.FACTION else frozenset()
@@ -526,10 +636,17 @@ class NoesisGovernanceRuntime:
                 assigned_entity_ids=assigned,
             )
             res = await self.submit_via_mar_async(db, hctx, proposal)
+            if job.role == AgentRole.FACTION and fac:
+                comparisons[-1]["outcome"] = "committed" if res.get("accepted") else "rejected"
+                comparisons[-1]["reason"] = res.get("reason")
             if res.get("accepted"):
                 committed.append({"role": job.role.value, "agent_id": job.agent_id, "proposal_id": proposal.proposal_id, "revision": res.get("revision")})
             else:
                 rejected.append({"role": job.role.value, "agent_id": job.agent_id, "proposal_id": proposal.proposal_id, "reason": res.get("reason")})
+
+        observe("policy_comparison", status="ok" if comparisons else "skipped", compared=len(comparisons), matches=sum(c["match"] for c in comparisons), decisions=comparisons)
+        observe("reasoning", status="ok" if selected and len(shadow_logged) < len(selected) else "skipped", deterministic=reasoning_counts["deterministic"], model=reasoning_counts["model"], shadow_jobs=len(shadow_logged))
+        observe("gateway", status="warning" if rejected else ("ok" if committed else "skipped"), committed=len(committed), rejected=len(rejected))
 
         # Drain projections only when NOT in global shadow mode
         if self.switches.mode != "shadow":
@@ -537,6 +654,7 @@ class NoesisGovernanceRuntime:
         else:
             proj = {"projected": 0, "failed": 0, "shadow_skipped": True}
 
+        observe("outbox", status="warning" if proj.get("failed") else ("skipped" if proj.get("shadow_skipped") else "ok"), projected=proj.get("projected", 0), failed=proj.get("failed", 0))
         domain_committed = sum(1 for c in committed if c["role"] != AgentRole.ACTOR.value)
         actor_committed = sum(1 for c in committed if c["role"] == AgentRole.ACTOR.value)
         latest_rev = ensure_session_record(db, campaign_id, world_id).revision
@@ -556,6 +674,10 @@ class NoesisGovernanceRuntime:
             "rejected": rejected,
             "shadow_logged": shadow_logged,
             "actor_decisions": actor_decisions,
+            "autonomous_owners": owners,
+            "policy_comparisons": comparisons,
+            "cognition_metrics": {"pressure_samples": pressure_samples, "reasoning_counts": reasoning_counts,
+                                  "adaptive_activation": self.switches.use_adaptive_activation},
             "processed_event_ids": processed_event_ids,
             "subjective_claims_added": subjective_claims_added,
             "omniscient_exposures": omniscient_exposures,
@@ -624,7 +746,7 @@ def seed_showcase_world(db, campaign_id: str, world_id: str, *, seed: int = 2026
         ],
         faction_states=[
             FactionState(faction_id="fac_merchants", name="Glass Quay Guild", goal="secure trade route", resources=3),
-            FactionState(faction_id="fac_lantern", name="Lantern Compact", goal="claim salvage rights", resources=2),
+            FactionState(faction_id="fac_lantern", name="Lantern Compact", goal="claim salvage rights", resources=3),
         ],
         quest_records=[],
     )

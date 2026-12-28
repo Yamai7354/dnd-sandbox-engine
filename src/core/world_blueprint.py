@@ -123,6 +123,10 @@ class CreatureTemplate(BaseModel):
     name: str
     habitat_location_ids: list[str] = Field(default_factory=list)
     threat_level: Literal["low", "medium", "high", "deadly"] = "medium"
+    cognition_kind: Literal["animal", "intelligent_creature", "humanoid"] = "animal"
+    temperament: Literal["timid", "territorial", "cautious", "opportunistic", "aggressive"] = "territorial"
+    diet: str = "omnivore"
+    carrying_capacity: int = Field(default=4, ge=1, le=100)
     hp: int = Field(default=12, ge=1)
     ac: int = Field(default=12, ge=1)
     damage_dice: str = "1d6"

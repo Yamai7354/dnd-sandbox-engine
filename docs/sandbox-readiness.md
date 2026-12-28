@@ -1,5 +1,15 @@
 # Sandbox Readiness & Game Direction
 
+**Historical assessment:** the table and proposed loop below predate P0-P16.
+Do not use them to determine current implementation status. The current
+system map is [architecture](architecture.md), action execution is
+[player actions](player-action-resolution.md), and the actual living-world
+ownership and limits are in [living world](living-world-runtime.md).
+The [integration remediation report](reports/p11-p16-integration-remediation.md)
+and Architecture diagnostics supersede the older gap list. Independent
+wall-clock time, generic scene affordances, full live QA and durable
+postcommit recovery still need work.
+
 This is a code review, not a gameplay benchmark. Status means **wired**
 (connected in the current route/UI), **partial** (some code available but
 missing an end-to-end guarantee), or **proposed** (not implemented).

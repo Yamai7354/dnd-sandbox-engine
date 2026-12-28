@@ -34,76 +34,59 @@ _LOGIC_TIMEOUT = 30.0
 _call_log: deque = deque(maxlen=200)
 
 
+def _local_services() -> dict[str, str]:
+    """Shared local desktop auxiliary servers (no LM Studio LLM fallback)."""
+    return {
+        "decision_url": os.getenv("DECISION_MODEL_URL") or "http://127.0.0.1:8090",
+        "embedding_url": os.getenv("EMBEDDING_API_URL") or "http://127.0.0.1:8801/v1",
+        "rerank_url": os.getenv("RERANK_API_URL") or "http://127.0.0.1:8804/v1",
+        "vad_url": os.getenv("VAD_URL") or "",
+    }
+
+
 def _build_profiles() -> dict:
-    mac_url     = os.getenv("LM_STUDIO_STORY_URL") or os.getenv("LM_STUDIO_MACBOOK_URL") or "http://127.0.0.1:1234/v1"
-    desktop_url = os.getenv("LM_STUDIO_DESKTOP_URL") or "http://127.0.0.1:5000/v1"
-
-    mac_story_model     = os.getenv("STORY_MODEL",          "local-model")
-    mac_logic_model     = os.getenv("LOGIC_MODEL",          "local-model")
-    desktop_story_model = os.getenv("DESKTOP_STORY_MODEL",  "local-model")
-    desktop_logic_model = os.getenv("DESKTOP_LOGIC_MODEL",  "local-model")
-
-    cloud_story_url     = os.getenv("VOICE_URL") or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
-    cloud_logic_url     = os.getenv("HELPER_URL") or cloud_story_url
-    cloud_story_model   = os.getenv("VOICE_MODEL") or "deepseek/deepseek-chat"
-    cloud_logic_model   = os.getenv("HELPER_MODEL") or cloud_story_model
-    cloud_api_key       = os.getenv("OPENROUTER_API_KEY") or os.getenv("VOICE_API_KEY") or ""
+    cloud_story_url   = os.getenv("VOICE_URL") or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
+    cloud_logic_url   = os.getenv("HELPER_URL") or cloud_story_url
+    cloud_story_model = os.getenv("VOICE_MODEL") or "deepseek/deepseek-chat"
+    cloud_logic_model = os.getenv("HELPER_MODEL") or cloud_story_model
+    cloud_api_key     = os.getenv("OPENROUTER_API_KEY") or os.getenv("VOICE_API_KEY") or ""
 
     return {
-        "mac": {
-            "label":        "Mac (default)",
-            "story_url":    mac_url,
-            "logic_url":    mac_url,
-            "story_model":  mac_story_model,
-            "logic_model":  mac_logic_model,
-            "story_key":    "lm-studio",
-            "logic_key":    "lm-studio",
-        },
-        "desktop": {
-            "label":        "Desktop",
-            "story_url":    desktop_url,
-            "logic_url":    desktop_url,
-            "story_model":  desktop_story_model,
-            "logic_model":  desktop_logic_model,
-            "story_key":    "lm-studio",
-            "logic_key":    "lm-studio",
-        },
-        "split": {
-            "label":        "Split (story→Desktop, logic→Mac)",
-            "story_url":    desktop_url,
-            "logic_url":    mac_url,
-            "story_model":  desktop_story_model,
-            "logic_model":  mac_logic_model,
-            "story_key":    "lm-studio",
-            "logic_key":    "lm-studio",
-        },
         "cloud": {
-            "label":        "Cloud (Voice + Helper)",
-            "story_url":    cloud_story_url,
-            "logic_url":    cloud_logic_url,
-            "story_model":  cloud_story_model,
-            "logic_model":  cloud_logic_model,
-            "story_key":    cloud_api_key or "not-set",
-            "logic_key":    cloud_api_key or "not-set",
+            "label":       "Cloud LLM (OpenRouter)",
+            "story_url":   cloud_story_url,
+            "logic_url":   cloud_logic_url,
+            "story_model": cloud_story_model,
+            "logic_model": cloud_logic_model,
+            "story_key":   cloud_api_key or "not-set",
+            "logic_key":   cloud_api_key or "not-set",
+        },
+        "hybrid": {
+            "label":       "Hybrid (Cloud LLM + Desktop decision/embed/rerank/VAD)",
+            "story_url":   cloud_story_url,
+            "logic_url":   cloud_logic_url,
+            "story_model": cloud_story_model,
+            "logic_model": cloud_logic_model,
+            "story_key":   cloud_api_key or "not-set",
+            "logic_key":   cloud_api_key or "not-set",
         },
     }
 
 
 class ModelRouter:
     """
-    Routes generation requests to LM Studio based on task type.
-    Supports runtime profile switching via switch_profile().
+    Routes LLM generation requests to configured API endpoints while exposing
+    shared local desktop auxiliary servers (decision, embedding, rerank, VAD).
     """
 
     def __init__(self):
         self.profiles = _build_profiles()
+        self.local_services = _local_services()
         default_profile = os.getenv("LLM_PROFILE", "").strip().lower()
         if default_profile in self.profiles:
             self._active = default_profile
-        elif os.getenv("OPENROUTER_API_KEY") or os.getenv("VOICE_PROVIDER", "").lower() == "cloud":
-            self._active = "cloud"
         else:
-            self._active = "mac"
+            self._active = "cloud"
         self._apply_profile(self._active)
         self.comfyui_url = os.getenv("COMFYUI_DESKTOP_URL", "http://127.0.0.1:8188")
 
@@ -113,8 +96,8 @@ class ModelRouter:
 
     def _apply_profile(self, name: str) -> None:
         p = self.profiles[name]
-        self.story_client = AsyncOpenAI(base_url=p["story_url"], api_key=p.get("story_key", "lm-studio"))
-        self.logic_client = AsyncOpenAI(base_url=p["logic_url"], api_key=p.get("logic_key", "lm-studio"))
+        self.story_client = AsyncOpenAI(base_url=p["story_url"], api_key=p.get("story_key", "not-set"))
+        self.logic_client = AsyncOpenAI(base_url=p["logic_url"], api_key=p.get("logic_key", "not-set"))
         self.story_url    = p["story_url"]
         self.logic_url    = p["logic_url"]
         self.story_model  = p["story_model"]
@@ -124,6 +107,7 @@ class ModelRouter:
     def switch_profile(self, name: str) -> dict:
         """Hot-swap the active routing profile. Rebuilds from current env vars, then applies."""
         self.profiles = _build_profiles()
+        self.local_services = _local_services()
         if name not in self.profiles:
             raise ValueError(f"Unknown profile '{name}'. Available: {list(self.profiles)}")
         self._apply_profile(name)
@@ -152,6 +136,7 @@ class ModelRouter:
             "logic_url":      p["logic_url"],
             "story_model":    self.story_model,
             "logic_model":    self.logic_model,
+            "local_services": dict(self.local_services),
             "available":      {k: v["label"] for k, v in self.profiles.items()},
         }
 

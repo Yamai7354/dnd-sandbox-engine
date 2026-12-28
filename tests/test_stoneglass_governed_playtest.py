@@ -73,6 +73,10 @@ def test_stoneglass_governed_playtest_with_durable_kgk_and_recovery(db, tmp_path
         assert d1["proposals_committed"] >= 3
         assert d1["revision"] == ensure_session_record(db, cid, wid).revision
         assert d1["projected"] >= 1
+        samples = {s["actor_id"]: s for s in d1["cognition_metrics"]["pressure_samples"]}
+        assert {"npc_mara", "npc_kestrel"} <= samples.keys()
+        assert 0 <= samples["npc_mara"]["pressure"] <= 1
+        assert {"needs", "mechanical_ability", "belief_count", "experience_count", "routine_count"} <= samples["npc_mara"].keys()
 
         # Verify actual durable KGK statements were written
         assert len(kernel.store.all_statements()) >= 1

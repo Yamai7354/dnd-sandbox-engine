@@ -7,10 +7,10 @@ def test_starter_launch_resume_isolation(isolated_client):
     c = isolated_client
     menu = c.get("/api/v2/adventures/menu").json()
     assert len(menu["starters"]) == 6
-    assert [s["id"] for s in menu["starters"] if s["available"]] == ["open_road"]
+    assert {s["id"] for s in menu["starters"] if s["available"]} == {"open_road", "dying_kingdom"}
     cid = menu["active_campaign_id"]
     body = {"starter_id": "open_road", "campaign_id": cid, "request_id": str(uuid.uuid4()), "hero_name": "Aster"}
-    assert c.post("/api/v2/adventures/start", json={**body, "starter_id": "dying_kingdom"}).status_code == 400
+    assert c.post("/api/v2/adventures/start", json={**body, "starter_id": "lurking_dark"}).status_code == 400
     before = c.get("/api/v2/sessions").json()
     assert c.post("/api/v2/adventures/resume", json={"campaign_id": cid, "world_id": "no-such-world"}).status_code == 404
     assert c.get("/api/v2/sessions").json() == before

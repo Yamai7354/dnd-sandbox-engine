@@ -193,6 +193,7 @@ class SaveSlotBody(BaseModel):
 class ResetCampaignBody(BaseModel):
     clear_lore: bool = True
     clear_character: bool = False
+    reseed: bool = False
 
 
 class GenerateWorldBody(BaseModel):
@@ -337,9 +338,17 @@ class TtsRequest(BaseModel):
 
 
 def _check_invite_token(request: Request) -> None:
-    """Lightweight single-token guard ONLY when DND_INVITE_TOKEN is configured (public tunnel)."""
+    """Single-token guard when DND_INVITE_TOKEN is set and tunnel/remote access is active."""
     required = os.getenv("DND_INVITE_TOKEN", "").strip()
     if not required:
+        return
+    tunnel_enabled = os.getenv("CLOUDFLARE_TUNNEL_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    has_proxy_header = any(
+        request.headers.get(h)
+        for h in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip")
+    )
+    host = request.client.host if request.client else ""
+    if not tunnel_enabled and not has_proxy_header and host in ("127.0.0.1", "::1"):
         return
     provided = (
         request.headers.get("x-dnd-token")
@@ -377,7 +386,48 @@ def build_v2_router(
     qdrant_store: Any = None,
     use_memory_only: bool = False,
 ) -> APIRouter:
-    router = APIRouter(prefix="/api/v2", tags=["v2"])
+    from fastapi.routing import APIRoute
+    from core.architecture_observer import PATHS, begin as begin_arch, end as end_arch, observe
+
+    class ObservedGameplayRoute(APIRoute):
+        async def handle(self, scope, receive, send):
+            config = PATHS.get(self.name) if scope.get("method") == "POST" else None
+            if not config:
+                return await super().handle(scope, receive, send)
+            cid, wid = _active_ids()
+            rec = _get_session_rec()
+            before = load_living_world(db, cid, wid).world_time
+            tid, token = begin_arch(*config, campaign_id=cid, world_id=wid,
+                                    branch=rec.branch_generation, revision=rec.revision, world_time=before)
+            http_status = None
+            complete = False
+            status = "failed"
+            observe("request", method="POST")
+            async def tracked_send(message):
+                nonlocal http_status, complete
+                if message["type"] == "http.response.start":
+                    http_status = message["status"]
+                if message["type"] == "http.response.body" and not message.get("more_body", False):
+                    complete = True
+                await send(message)
+            try:
+                await super().handle(scope, receive, tracked_send)
+                status = "ok" if complete and http_status and http_status < 400 else "failed"
+            except BaseException as exc:
+                http_status = getattr(exc, "status_code", http_status)
+                status = "rejected" if http_status and 400 <= http_status < 500 else "failed"
+                raise
+            finally:
+                observe("response", status=status, http_status=http_status, transport_complete=complete)
+                # Do not attribute a different active scope's revision to this request.
+                metadata = {"http_status": http_status, "transport_complete": complete}
+                if _active_ids() == (cid, wid):
+                    after = _get_session_rec()
+                    metadata.update(revision_after=after.revision, world_time_after=load_living_world(db,cid,wid).world_time,
+                                    branch_after=after.branch_generation)
+                end_arch(tid, token, status=status, **metadata)
+
+    router = APIRouter(prefix="/api/v2", tags=["v2"], route_class=ObservedGameplayRoute)
     pipeline = pipeline if pipeline is not None else DMPipelineV2(
         llm_router=llm_router,
         decision_client=DecisionClient(),
@@ -611,6 +661,8 @@ def build_v2_router(
 
     def _build_turn_undo_snapshot() -> dict[str, Any]:
         cid, wid = _active_ids()
+        lw = load_living_world(db, cid, wid)
+        disc = load_discovery(db, cid, wid)
         return {
             _RULESET_KEY: _get_ruleset().model_dump(),
             "active_character": _load_scoped_character(),
@@ -619,6 +671,11 @@ def build_v2_router(
             "dynamic_clocks": [c.model_dump() for c in _load_scoped_clocks()],
             "mechanic_events": _load_scoped_mechanic_events(),
             "dm_director_notes": _sget("dm_director_notes", None),
+            "living_world": lw.model_dump(),
+            "governance_cognition": _sget("governance_cognition", {}),
+            "governance_activities": _sget("governance_activities", []),
+            "stoneglass_progress": _sget("stoneglass_progress", None),
+            "discovery_state": disc.model_dump(),
             "messages": load_session_messages(db, cid, wid, legacy_fallback=_is_legacy_default()),
             "revision": _get_session_rec().revision,
         }
@@ -657,11 +714,18 @@ def build_v2_router(
                 "discovery_state": load_discovery(db, cid, wid).model_dump(),
                 "player_journal": [j.model_dump() for j in load_player_journal(db, cid, wid)],
                 "living_world": load_living_world(db, cid, wid).model_dump(),
+                "governance_cognition": _sget("governance_cognition", {}),
+                "governance_activities": _sget("governance_activities", []),
                 "merchants": {k: v.model_dump() for k, v in load_merchants(db, cid, wid).items()},
                 "resolved_encounters": list(_sget("resolved_encounters", []) or []),
                 "starter_run": _sget("starter_run", None),
                 "stoneglass_progress": _sget("stoneglass_progress", None),
                 "world_blueprint": _sget("world_blueprint", None),
+                "hero_id": _sget("hero_id", None),
+                "governance_switches": _sget("governance_switches", None),
+                "governance_switch_manifest": _sget("governance_switch_manifest", None),
+                "world_template_snapshots": _sget("world_template_snapshots", {}),
+                "world_content_instances": _sget("world_content_instances", {}),
             },
             "messages": messages,
             "kg_checkpoint": {
@@ -732,6 +796,8 @@ def build_v2_router(
             )
         if "living_world" in snap and isinstance(snap["living_world"], dict):
             save_living_world(db, cid, wid, WorldSimulationState.model_validate(snap["living_world"]))
+            _sset("governance_cognition", snap.get("governance_cognition", {}), commit=False)
+            _sset("governance_activities", snap.get("governance_activities", []), commit=False)
         if "merchants" in snap and isinstance(snap["merchants"], dict):
             save_merchants(db, cid, wid, {k: Merchant.model_validate(v) for k, v in snap["merchants"].items()})
         if "resolved_encounters" in snap:
@@ -762,8 +828,46 @@ def build_v2_router(
                 sync_legacy=_is_legacy_default(),
             )
 
+        for key in ("hero_id", "governance_switches", "governance_switch_manifest", "world_template_snapshots", "world_content_instances"):
+            if key in snap:
+                _sset(key, snap[key], commit=False)
         # Bump revision on restore so any pre-restore vectors/requests are visibly stale
         bump_revision(db, cid, wid, commit=True)
+
+    def _advance_gameplay_time(state, *, progress=None, **kwargs):
+        from core.governance.integration import load_switches
+        from core.stoneglass import StoneglassProgress, prepare_local_creatures
+        from core.ecology import ecology_snapshot
+        cid, wid = _active_ids()
+        switches = load_switches(db, cid, wid)
+        if kwargs.get("action_id") and kwargs["action_id"] in state.processed_action_ids:
+            return advance_world_time(state, actor_owner=switches.autonomous_owner("actor"),
+                                      faction_owner=switches.autonomous_owner("faction"), **kwargs)
+        bp = _sget("world_blueprint", {}) or {}
+        loc = _load_player()[1]
+        own_progress = progress is None
+        if own_progress:
+            progress = StoneglassProgress.model_validate(_sget("stoneglass_progress", {}) or {})
+        # Materialize bounded local actors before the tick so they participate in its owner policy.
+        created = prepare_local_creatures(loc, progress, state, bp)
+        summary = advance_world_time(state, actor_owner=switches.autonomous_owner("actor"),
+                                     faction_owner=switches.autonomous_owner("faction"), **kwargs)
+        # Reconcile the quest guardian after a scarcity loss without resurrecting it.
+        created += prepare_local_creatures(loc, progress, state, bp)
+        if own_progress and bp:
+            _sset("stoneglass_progress", progress.model_dump(), commit=False)
+        ec = ecology_snapshot(state)
+        observe("creature_lifecycle", status="ok" if state.ecology else "skipped",
+                materialized=len(created), linked=ec["linked"], anonymous=ec["anonymous"], retired=len(ec["retired"]))
+        return summary
+
+    def _record_world_tick(summary: dict[str, Any], source: str) -> None:
+        if summary.get("skipped_duplicate"):
+            return
+        from core.diagnostics import trace_store
+        cid, wid = _active_ids()
+        trace_store.record_quick(kind=source, label=f"World tick: {source}", anchor="world_tick",
+                                 campaign_id=cid, world_id=wid, detail=summary)
 
     async def _run_governance_after_commit(
         *,
@@ -775,6 +879,8 @@ def build_v2_router(
         affected_entities: list[str] | None = None,
         source: str = "gameplay_api",
         discoverable: bool = True,
+        tick_summary: dict[str, Any] | None = None,
+        interaction_kind: str = "",
     ) -> dict[str, Any]:
         """Dispatch a committed gameplay event through the switch-gated governance runtime.
 
@@ -789,7 +895,9 @@ def build_v2_router(
         cid, wid = _active_ids()
         switches = load_switches(db, cid, wid)
         if switches.mode == "disabled":
+            observe("governance", status="skipped", mode="disabled")
             return {"enabled": False, "mode": "disabled", "revision": _get_session_rec().revision}
+        observe("governance", mode=switches.mode, event_kind=kind)
         tid = trace_store.start_trace(
             kind=source,
             label=f"{source}: {title[:60]}",
@@ -809,7 +917,7 @@ def build_v2_router(
             source=source,
             status="resolved",
             resolved_at=lw.world_time,
-            discoverable=discoverable,
+            discoverable=discoverable, interaction_kind=interaction_kind,
         )
         rt = NoesisGovernanceRuntime(
             switches=switches,
@@ -817,7 +925,7 @@ def build_v2_router(
             llm_router=getattr(pipeline, "router", None),
         )
         try:
-            full_result = await rt.dispatch_committed_event_async(db, cid, wid, ev, world_time=lw.world_time)
+            full_result = await rt.dispatch_committed_event_async(db, cid, wid, ev, world_time=lw.world_time, tick_summary=tick_summary)
             dur_ms = (time.monotonic() - t0) * 1000.0
             trace_store.pin(
                 tid,
@@ -836,6 +944,13 @@ def build_v2_router(
                     "rejected": full_result.get("rejected"),
                     "shadow_logged": full_result.get("shadow_logged"),
                     "actor_decisions": full_result.get("actor_decisions"),
+                    "autonomous_owners": full_result.get("autonomous_owners"),
+                    "policy_comparisons": full_result.get("policy_comparisons"),
+                    "cognition_metrics": full_result.get("cognition_metrics"),
+                    "world_time": lw.world_time,
+                    "branch_generation": _get_session_rec().branch_generation,
+                    "subjective_claims_added": full_result.get("subjective_claims_added"),
+                    "omniscient_exposures": full_result.get("omniscient_exposures"),
                     "projected": full_result.get("projected"),
                     "revision": full_result.get("revision"),
                 },
@@ -843,6 +958,7 @@ def build_v2_router(
             trace_store.finish_trace(tid, status="ok", metadata={"revision": full_result.get("revision")})
             return rt.public_summary(full_result, revision=_get_session_rec().revision)
         except Exception as exc:
+            observe("governance", status="failed", error_type=type(exc).__name__)
             dur_ms = (time.monotonic() - t0) * 1000.0
             trace_store.pin(
                 tid,
@@ -964,7 +1080,7 @@ def build_v2_router(
 
     @router.post("/adventures/start")
     async def adventure_start(body: StarterAdventureBody, request: Request):
-        from core.starter_adventures import starter_by_id, open_road_blueprint
+        from core.starter_adventures import starter_by_id, build_starter_blueprint
         from core.world_compiler import compile_blueprint_to_session
         from core.mechanics.inventory import InventoryItem
         _check_invite_token(request)
@@ -981,7 +1097,7 @@ def build_v2_router(
         name = body.hero_name.strip()
         if not 1 <= len(name) <= 80:
             raise HTTPException(status_code=400, detail="Hero name must be 1–80 characters")
-        wid = f"open-road-{rid}"
+        wid = f"{body.starter_id.replace('_', '-')}-{rid}"
         bp = scoped_get(db, cid, wid, "world_blueprint", None)
         run = scoped_get(db, cid, wid, "starter_run", None)
         if bp and bp.get("metadata", {}).get("starter_request_id") != rid:
@@ -991,16 +1107,16 @@ def build_v2_router(
             if bp is None:
                 if any((s.campaign_id, s.world_id) == (cid, wid) for s in list_sessions(db)):
                     raise HTTPException(status_code=409, detail="World ID is already in use")
-                blueprint = open_road_blueprint(rid, wid)
-                compile_blueprint_to_session(db, blueprint, campaign_id=cid, world_id=wid)
+                blueprint = build_starter_blueprint(body.starter_id, rid, wid)
+                compile_blueprint_to_session(db, blueprint, campaign_id=cid, world_id=wid, commit=False)
                 bp = blueprint.model_dump()
             try:
-                gear = [InventoryItem(id=f"starter-{rid}-{t['template_id']}", name=t["name"], item_category=t["item_category"], weight=t["weight"], slot=t["slot"], equipped=bool(t["slot"]), stat_modifiers=t["stat_modifiers"], damage_dice=t["damage_dice"]) for t in bp["item_templates"] if t["name"] in ("Ashwood Spear", "Watch Cloak")]
-                hero = PlayerCharacter(name=name, race="Human", character_class="Wanderer", background="Traveler", goal="Investigate the missing ships", hp=24, max_hp=24, attributes={"STR":12,"DEX":14,"CON":12,"INT":10,"WIS":12,"CHA":10}, equipment=[item.name for item in gear])
+                gear = [InventoryItem(id=f"starter-{rid}-{t['template_id']}", name=t["name"], item_category=t["item_category"], weight=t["weight"], slot=t["slot"], equipped=bool(t["slot"]), stat_modifiers=t["stat_modifiers"], damage_dice=t["damage_dice"]) for t in bp["item_templates"] if t["name"] in (starter.get("starting_gear") or [])]
+                hero = PlayerCharacter(name=name, race="Human", character_class="Wanderer", background="Traveler", goal=starter["goal"], hp=24, max_hp=24, attributes={"STR":12,"DEX":14,"CON":12,"INT":10,"WIS":12,"CHA":10}, equipment=[item.name for item in gear])
                 scoped_set(db, cid, wid, "active_character", hero.model_dump(), commit=False)
                 scoped_set(db, cid, wid, "inventory_items", [item.model_dump() for item in gear], commit=False)
                 disc = load_discovery(db, cid, wid)
-                record_discovery(disc, kind="npc", key="Mara Kell", label="Mara Kell", source="starter_prologue", event_id=rid)
+                record_discovery(disc, kind="npc", key=starter["initial_npc"], label=starter["initial_npc"], source="starter_prologue", event_id=rid)
                 save_discovery(db, cid, wid, disc, commit=False)
                 append_session_message(db, cid, wid, "assistant", starter["prologue"], commit=False)
                 scoped_set(db, cid, wid, "starter_run", {"starter_id": body.starter_id, "request_id": rid, "initialized": True}, commit=False)
@@ -1013,9 +1129,9 @@ def build_v2_router(
         return {"session": _menu_session(rec), "created": created, "live_calls_used": 0}
 
     def _stoneglass_scene():
-        from core.stoneglass import StoneglassProgress, scene_entities
+        from core.stoneglass import StoneglassProgress, scene_entities, prepare_local_creatures
         cid, wid = _active_ids()
-        if (_sget("starter_run", {}) or {}).get("starter_id") != "open_road":
+        if not _sget("world_blueprint", None) or not _load_scoped_character():
             return None
         gold, loc = _load_player()
         living = load_living_world(db, cid, wid)
@@ -1023,14 +1139,15 @@ def build_v2_router(
         bp = _sget("world_blueprint", {}) or {}
         char = _load_scoped_character() or {}
         merchants = load_merchants(db, cid, wid)
-        quest = next((q for q in living.quest_records if q.title == "The Missing Ships"), None)
+        quest = next((q for q in living.quest_records if q.is_player_visible), None)
         description = next((l.get("description", "") for l in bp.get("locations", []) if l["name"] == loc), "")
+        prepare_local_creatures(loc, progress, living, bp)  # read-only preview; no SQLite mutation
         entities = scene_entities(loc, progress, living, bp, merchants, bool(char.get("dead")))
         registry = artwork.load_registry(db, cid, wid)
         profiles = {p.key: p for p in _art_profiles()}
         for entity in entities:
             kind = "npc" if entity["kind"] == "merchant" else entity["kind"]
-            profile = profiles.get(f"{kind}:{entity['id']}")
+            profile = profiles.get(f"{kind}:{entity.get('species_id') or entity['id']}")
             if profile:
                 digest = _art_digest(profile, registry)
                 if digest:
@@ -1048,8 +1165,6 @@ def build_v2_router(
 
     @router.post("/scene/interact")
     async def scene_interact(body: SceneInteractionBody, request: Request):
-        from core.stoneglass import StoneglassProgress, interact
-        from core.living_world import WorldEvent
         _check_invite_token(request)
         cid, wid = _active_ids()
         if (body.campaign_id, body.world_id) != (cid, wid):
@@ -1059,97 +1174,118 @@ def build_v2_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid action ID") from exc
         async with _lock_registry.get(cid, wid):
-            if (cid, wid) != _active_ids():
-                raise HTTPException(status_code=409, detail="Adventure changed. Reload the scene.")
-            scene = _stoneglass_scene()
-            if scene is None:
-                raise HTTPException(status_code=404, detail="This adventure has no local object scene.")
-            progress = StoneglassProgress.model_validate(_sget("stoneglass_progress", {}) or {})
-            receipt = progress.receipts.get(action_id)
-            if receipt:
-                if (receipt["entity_id"], receipt["action"]) != (body.entity_id, body.action):
-                    raise HTTPException(status_code=409, detail="Action ID already used.")
-                return {"scene": scene, "result": receipt["result"], "duplicate": True}
-            if scene["revision"] != body.expected_revision:
-                raise HTTPException(status_code=409, detail="The scene changed. Refresh and try again.")
-            if any(check.status == "pending" and check.revision == scene["revision"] for check in load_pending_checks(db, cid, wid).values()):
-                raise HTTPException(status_code=409, detail="Resolve the pending dice check first.")
-            entity = next((e for e in scene["entities"] if e["id"] == body.entity_id), None)
-            if entity is None:
-                raise HTTPException(status_code=400, detail="That object is not here.")
-            char = _load_scoped_character()
-            if not char or char.get("dead"):
-                raise HTTPException(status_code=400, detail="Your hero cannot act.")
-            living = load_living_world(db, cid, wid)
-            merchants = load_merchants(db, cid, wid)
-            resolved = list(_sget("resolved_encounters", []) or [])
-            gold, loc = _load_player()
-            event_id = f"scene:{action_id}"
-            try:
-                outcome, gold = interact(entity=entity, action=body.action, progress=progress, living=living,
-                    blueprint=_sget("world_blueprint", {}), character=char, inventory=inventory_engine,
-                    gold=gold, merchants=merchants, resolved_ids=resolved, event_id=event_id)
-                clocks = _load_scoped_clocks()
-                advance_world_time(living, minutes=outcome.minutes, action_id=event_id, clocks=clocks)
-                living.resolved_events.append(WorldEvent(event_id=event_id, title=outcome.title, detail=outcome.text,
-                    kind="player_action", location=loc, affected_entities=[entity["id"]], source="scene_interaction",
-                    status="resolved", due_time=living.world_time, resolved_at=living.world_time))
-                disc = load_discovery(db, cid, wid)
-                if entity["kind"] == "npc":
-                    actor = next(a for a in living.npc_actors if a.npc_id == entity["id"])
-                    record_discovery(disc, kind="npc", key=actor.name, label=actor.name, source="scene", event_id=event_id)
-                    if actor.faction:
-                        record_discovery(disc, kind="faction", key=actor.faction, label=actor.faction, source="scene", event_id=event_id)
-                if entity["kind"] == "creature":
-                    record_discovery(disc, kind="fact", key=f"creature:{entity['id']}", label=entity["title"], source="scene", event_id=event_id)
-                if outcome.fact:
-                    record_discovery(disc, kind="fact", key=outcome.fact[0], label=outcome.fact[1], source="scene", event_id=event_id)
-                notes = _load_scoped_director()
-                if notes:
-                    for q in notes.quests:
-                        current = next((t for t in living.quest_records if t.title == q.title), None)
-                        if current:
-                            q.status = current.status
-                    for f in notes.factions:
-                        current = next((t for t in living.faction_states if t.name == f.name), None)
-                        if current:
-                            f.standing = current.standing
-                    _save_scoped_director(notes, commit=False)
-                result = {"title": outcome.title, "text": outcome.text, "roll": outcome.roll}
-                progress.receipts[action_id] = {"entity_id": body.entity_id, "action": body.action, "result": result}
-                _sset("stoneglass_progress", progress.model_dump(), commit=False)
-                _save_scoped_character(char, commit=False)
-                _sset("player_gold", gold, commit=False)
-                _sset("inventory_items", [i.model_dump() for i in inventory_engine.items], commit=False)
-                _sset("resolved_encounters", resolved, commit=False)
-                save_merchants(db, cid, wid, merchants, commit=False)
-                save_living_world(db, cid, wid, living, commit=False)
-                save_discovery(db, cid, wid, disc, commit=False)
-                _save_scoped_clocks(clocks, commit=False)
-                append_journal_entry(db, cid, wid, PlayerJournalEntry(event_id=event_id, category=outcome.category,
-                    title=outcome.title, detail=outcome.text), commit=False)
-                append_session_message(db, cid, wid, "user", next(a["label"] for a in entity["actions"] if a["id"] == body.action) + f" — {entity['title']}", commit=False)
-                append_session_message(db, cid, wid, "assistant", outcome.text + (f"\n\n{outcome.roll}" if outcome.roll else ""), commit=False)
-                bump_revision(db, cid, wid, commit=True)
-            except ValueError as exc:
-                db.rollback()
-                _restore_scope_inventory(cid, wid)
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except Exception:
-                db.rollback()
-                _restore_scope_inventory(cid, wid)
-                raise
-            gov_summary = await _run_governance_after_commit(
-                event_id=event_id,
-                kind="player_action",
-                title=outcome.title,
-                detail=outcome.text[:240],
-                location=loc,
-                affected_entities=[entity["id"]],
-                source="scene_interaction",
-                discoverable=True,
-            )
-            return {"scene": _stoneglass_scene(), "result": result, "duplicate": False, "revision": gov_summary["revision"], "governance": gov_summary}
+            return await _execute_scene_action_locked(body, cid, wid, action_id)
+
+    async def _execute_scene_action_locked(body, cid, wid, action_id, *, turn=None):
+        from core.stoneglass import StoneglassProgress, interact, prepare_local_creatures
+        from core.living_world import WorldEvent
+        if (cid, wid) != _active_ids():
+            raise HTTPException(status_code=409, detail="Adventure changed. Reload the scene.")
+        scene = _stoneglass_scene()
+        if scene is None:
+            raise HTTPException(status_code=404, detail="This adventure has no local object scene.")
+        progress = StoneglassProgress.model_validate(_sget("stoneglass_progress", {}) or {})
+        receipt = progress.receipts.get(action_id)
+        if receipt:
+            if (receipt["entity_id"], receipt["action"]) != (body.entity_id, body.action):
+                raise HTTPException(status_code=409, detail="Action ID already used.")
+            observe("action", status="skipped", reason="duplicate_action")
+            return {"scene": scene, "result": receipt["result"], "duplicate": True}
+        if scene["revision"] != body.expected_revision:
+            raise HTTPException(status_code=409, detail="The scene changed. Refresh and try again.")
+        if any(check.status == "pending" and check.revision == scene["revision"] for check in load_pending_checks(db, cid, wid).values()):
+            raise HTTPException(status_code=409, detail="Resolve the pending dice check first.")
+        entity = next((e for e in scene["entities"] if e["id"] == body.entity_id), None)
+        if entity is None:
+            raise HTTPException(status_code=400, detail="That object is not here.")
+        char = _load_scoped_character()
+        if not char or char.get("dead"):
+            raise HTTPException(status_code=400, detail="Your hero cannot act.")
+        living = load_living_world(db, cid, wid)
+        merchants = load_merchants(db, cid, wid)
+        resolved = list(_sget("resolved_encounters", []) or [])
+        gold, loc = _load_player()
+        event_id = f"scene:{action_id}"
+        try:
+            new_creatures = prepare_local_creatures(loc, progress, living, _sget("world_blueprint", {}) or {})
+            if new_creatures:
+                observe("creature_lifecycle", materialized=len(new_creatures), source="scene_interaction")
+            outcome, gold = interact(entity=entity, action=body.action, progress=progress, living=living,
+                blueprint=_sget("world_blueprint", {}), character=char, inventory=inventory_engine,
+                gold=gold, merchants=merchants, resolved_ids=resolved, event_id=event_id)
+            observe("action", kind=entity["kind"], minutes=outcome.minutes)
+            clocks = _load_scoped_clocks()
+            tick_summary = _advance_gameplay_time(living, minutes=outcome.minutes, action_id=event_id, clocks=clocks, progress=progress)
+            living.resolved_events.append(WorldEvent(event_id=event_id, title=outcome.title, detail=outcome.text,
+                kind="player_action", location=loc, affected_entities=[entity["id"]], source="scene_interaction",
+                status="resolved", due_time=living.world_time, resolved_at=living.world_time, interaction_kind=body.action if entity["kind"] == "creature" else ""))
+            disc = load_discovery(db, cid, wid)
+            if entity["kind"] == "npc":
+                actor = next(a for a in living.npc_actors if a.npc_id == entity["id"])
+                record_discovery(disc, kind="npc", key=actor.name, label=actor.name, source="scene", event_id=event_id)
+                if actor.faction:
+                    record_discovery(disc, kind="faction", key=actor.faction, label=actor.faction, source="scene", event_id=event_id)
+            if entity["kind"] == "creature":
+                record_discovery(disc, kind="fact", key=f"creature:{entity.get('species_id') or entity['id']}", label=entity["title"], source="scene", event_id=event_id)
+            if outcome.fact:
+                record_discovery(disc, kind="fact", key=outcome.fact[0], label=outcome.fact[1], source="scene", event_id=event_id)
+            notes = _load_scoped_director()
+            if notes:
+                for q in notes.quests:
+                    current = next((t for t in living.quest_records if t.title == q.title), None)
+                    if current:
+                        q.status = current.status
+                for f in notes.factions:
+                    current = next((t for t in living.faction_states if t.name == f.name), None)
+                    if current:
+                        f.standing = current.standing
+                _save_scoped_director(notes, commit=False)
+            result = {"title": outcome.title, "text": outcome.text, "roll": outcome.roll}
+            progress.receipts[action_id] = {"entity_id": body.entity_id, "action": body.action, "result": result}
+            _sset("stoneglass_progress", progress.model_dump(), commit=False)
+            _save_scoped_character(char, commit=False)
+            _sset("player_gold", gold, commit=False)
+            _sset("inventory_items", [i.model_dump() for i in inventory_engine.items], commit=False)
+            _sset("resolved_encounters", resolved, commit=False)
+            save_merchants(db, cid, wid, merchants, commit=False)
+            save_living_world(db, cid, wid, living, commit=False)
+            save_discovery(db, cid, wid, disc, commit=False)
+            _save_scoped_clocks(clocks, commit=False)
+            append_journal_entry(db, cid, wid, PlayerJournalEntry(event_id=event_id, category=outcome.category,
+                title=outcome.title, detail=outcome.text), commit=False)
+            append_session_message(db, cid, wid, "user", next(a["label"] for a in entity["actions"] if a["id"] == body.action) + f" — {entity['title']}", commit=False)
+            append_session_message(db, cid, wid, "assistant", outcome.text + (f"\n\n{outcome.roll}" if outcome.roll else ""), commit=False)
+            revision = bump_revision(db, cid, wid, commit=False)
+            if turn:
+                turn.damage_taken = max(0, (turn.hp or 0) - (char.get("hp") or 0))
+                _record_mechanical_turn(turn, revision, outcome.text + (f"\n\n{outcome.roll}" if outcome.roll else ""), loc, char, outcome.roll)
+            db.commit()
+            observe("commit", revision=revision, world_time=living.world_time)
+        except ValueError as exc:
+            db.rollback()
+            _restore_scope_inventory(cid, wid)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            db.rollback()
+            _restore_scope_inventory(cid, wid)
+            raise
+        _record_world_tick(tick_summary, "scene_interaction")
+        gov_summary = await _run_governance_after_commit(
+            event_id=event_id,
+            kind="player_action",
+            title=outcome.title,
+            detail=outcome.text[:240],
+            location=loc,
+            affected_entities=[entity["id"]],
+            source="scene_interaction",
+            interaction_kind=body.action if entity["kind"] == "creature" else "",
+            tick_summary=tick_summary,
+            discoverable=True,
+        )
+        if turn:
+            turn.response_revision = gov_summary["revision"]
+            upsert_turn_record(db, turn)
+        return {"scene": _stoneglass_scene(), "result": result, "duplicate": False, "revision": gov_summary["revision"], "governance": gov_summary}
 
     @router.get("/rulesets/presets")
     async def list_presets():
@@ -1403,6 +1539,18 @@ def build_v2_router(
 
     # ── Streaming DM Pipeline v2 ─────────────────────────────────────────────
 
+    def _record_mechanical_turn(turn, revision, text, location, char, roll=""):
+        turn.revision = revision
+        turn.dm_reply = text
+        turn.location = location
+        turn.hp = char.get("hp")
+        turn.max_hp = char.get("max_hp")
+        turn.player_dead = bool(char.get("dead"))
+        turn.roll_summary = roll
+        turn.committed = True
+        turn.status = "committed"
+        upsert_turn_record(db, turn, commit=False)
+
     @router.post("/dm/turn/stream")
     async def dm_turn_stream(body: StreamTurnBody, request: Request):
         _check_invite_token(request)
@@ -1420,18 +1568,56 @@ def build_v2_router(
         lock = _lock_registry.get(cid, wid)
         async with lock:
             rec = _get_session_rec()
+            # DND-003: idempotent turn_id replay
+            existing_turn = find_turn(db, cid, wid, turn_id)
+            if existing_turn is not None and existing_turn.status == "committed":
+                if existing_turn.player_input != body.message:
+                    raise HTTPException(status_code=409, detail="Turn ID already used for another action.")
+                observe("intent", status="skipped", reason="idempotent_turn_replay")
+                async def _replay_sse():
+                    yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': existing_turn.response_revision if existing_turn.response_revision is not None else existing_turn.revision, 'idempotent_replay': True, 'committed': True, 'text': existing_turn.dm_reply, 'location': existing_turn.location, 'clocks_ticked': existing_turn.clocks_ticked, 'hp': existing_turn.hp, 'max_hp': existing_turn.max_hp, 'damage_taken': existing_turn.damage_taken, 'player_dead': existing_turn.player_dead, 'admitted': existing_turn.admitted, 'indexed': existing_turn.indexed, 'projection_errors': existing_turn.projection_errors})}\n\n"
+                return StreamingResponse(_replay_sse(), media_type="text/event-stream")
+
             # DND-003: stale revision check
             if body.expected_revision is not None and body.expected_revision != rec.revision:
                 raise HTTPException(
                     status_code=409,
                     detail=f"Stale campaign revision {body.expected_revision}; current revision is {rec.revision}.",
                 )
-            # DND-003: idempotent turn_id replay
-            existing_turn = find_turn(db, cid, wid, turn_id)
-            if existing_turn is not None and existing_turn.status == "committed":
-                async def _replay_sse():
-                    yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': existing_turn.revision, 'idempotent_replay': True, 'committed': True, 'text': existing_turn.dm_reply, 'location': existing_turn.location, 'clocks_ticked': existing_turn.clocks_ticked, 'hp': existing_turn.hp, 'max_hp': existing_turn.max_hp, 'damage_taken': existing_turn.damage_taken, 'player_dead': existing_turn.player_dead, 'admitted': existing_turn.admitted, 'indexed': existing_turn.indexed, 'projection_errors': existing_turn.projection_errors})}\n\n"
-                return StreamingResponse(_replay_sse(), media_type="text/event-stream")
+            # Resolve only explicit, currently exposed mechanical affordances.
+            if not body.check_id:
+                from core.action_intents import resolve_scene_intent
+                scene = _stoneglass_scene()
+                resolved = resolve_scene_intent(body.message, scene)
+                observe("action_resolution", route=resolved.status, action=resolved.action)
+                if resolved.status == "clarify":
+                    async def _clarification():
+                        yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'committed': False, 'text': resolved.message})}\n\n"
+                    return StreamingResponse(_clarification(), media_type="text/event-stream")
+                if resolved.status == "matched":
+                    previous_hp = (_load_scoped_character() or {}).get("hp")
+                    turn = TurnRecord(turn_id=turn_id, campaign_id=cid, world_id=wid,
+                        revision=rec.revision, player_id=body.player_id, player_input=body.message,
+                        intent=resolved.action, hp=previous_hp)
+                    try:
+                        if resolved.action == "travel":
+                            result = await _execute_travel_locked(TravelBody(destination=resolved.target, expected_revision=rec.revision), cid, wid, turn=turn)
+                        else:
+                            action_id = uuid.uuid5(uuid.NAMESPACE_URL, f"noesis:{cid}:{wid}:{rec.branch_generation}:{turn_id}").hex
+                            result = await _execute_scene_action_locked(SceneInteractionBody(campaign_id=cid,
+                                world_id=wid, entity_id=resolved.entity_id, action=resolved.action,
+                                action_id=action_id, expected_revision=rec.revision), cid, wid, action_id, turn=turn)
+                    except Exception:
+                        db.rollback()
+                        raise
+                    async def _mechanical_reply():
+                        payload = {"type": "done", "turn_id": turn_id, "revision": result["revision"],
+                            "committed": True, "text": turn.dm_reply, "location": turn.location,
+                            "hp": turn.hp, "max_hp": turn.max_hp, "player_dead": turn.player_dead,
+                            "damage_taken": turn.damage_taken,
+                            "admitted": False, "indexed": False, "governance": result["governance"]}
+                        yield f"data: {json.dumps(payload)}\n\n"
+                    return StreamingResponse(_mechanical_reply(), media_type="text/event-stream")
 
             ruleset = _get_ruleset()
             vitals = _load_scoped_character() or {"name": "Adventurer", "level": 1, "ac": 12}
@@ -1480,6 +1666,7 @@ def build_v2_router(
                 )
 
             # Stage character mutation — do NOT commit HP/damage until stream succeeds (DND-003)
+            observe("intent", intent=intent, needs_roll=should_roll, rules_fit=rules_fit)
             staged_vitals = dict(vitals)
             damage_taken = 0
             player_dead = False
@@ -1634,13 +1821,14 @@ def build_v2_router(
             local_scene = _stoneglass_scene()
             if local_scene:
                 grounded_block += "\nSTONEGLASS: These objects are physically present: " + ", ".join(f"{e['title']} ({e['kind']})" for e in local_scene["entities"])
-                grounded_block += "\nOnly the committed nearby-object interactions can change this opening's clues, creature, merchant stock and quest status. Narrate roleplay freely without claiming an uncommitted clue, reward, combat victory or quest completion."
+                grounded_block += "\nOnly committed nearby-object interactions or known-route travel can change local clues, creatures, merchant stock, quest status or location. Narrate roleplay freely without claiming an uncommitted clue, reward, combat victory or quest completion."
                 if local_scene["quest"]:
                     grounded_block += f"\nOpening quest status: {local_scene['quest']['status']}"
                 known = load_discovery(db, cid, wid).facts
                 if known:
                     grounded_block += "\nPlayer's discovered facts: " + "; ".join(f.label for f in known[-10:])
             director_text = (grounded_block + "\n\n" + director_text).strip()
+            observe("recall", semantic_count=len(semantic_snippets), kg_count=len(kgk_snippets), recalled_count=len(recalled), local_graph=has_graph_world)
 
             triggered_clocks = [
                 c for c in _load_scoped_clocks()
@@ -1703,6 +1891,7 @@ def build_v2_router(
                     + director_text
                 ).strip()
 
+            start_revision, start_branch = rec.revision, rec.branch_generation
             async def _sse():
                 meta = {
                     "type": "meta",
@@ -1733,6 +1922,7 @@ def build_v2_router(
                         collected.append(tok)
                         yield f"data: {json.dumps({'type': 'token', 'provisional': True, 'turn_id': turn_id, 'text': tok})}\n\n"
                 except Exception as exc:
+                    observe("narration", status="failed", error_type=type(exc).__name__)
                     # Leave NO partial authoritative mutation on generation failure
                     upsert_turn_record(
                         db,
@@ -1753,6 +1943,7 @@ def build_v2_router(
                     return
 
                 full_reply = "".join(collected).strip()
+                observe("narration", chunks=len(collected))
 
                 # Stage & commit authoritative state AFTER generation completes (DND-003)
                 clocks = _load_scoped_clocks()
@@ -1762,7 +1953,7 @@ def build_v2_router(
                 active_director = director_notes
                 active_loc = current_loc
                 known_locs = [loc.name for loc in (active_director.locations if active_director else [])]
-                new_loc = await pipeline.detect_location_change(
+                new_loc = None if local_scene or intent == "ooc" else await pipeline.detect_location_change(
                     player_input=body.message,
                     dm_reply=full_reply,
                     current_location=current_loc,
@@ -1829,6 +2020,14 @@ def build_v2_router(
                         except Exception as exc:
                             print(f"[Director] Replan skipped ({exc})")
 
+                # The stream releases its initial request lock; do not commit a stale result.
+                if _active_ids() != (cid,wid) or _get_session_rec().revision != start_revision or _get_session_rec().branch_generation != start_branch:
+                    observe("commit", status="failed", reason="scope_or_revision_changed_during_stream")
+                    yield f"data: {json.dumps({'type':'error','turn_id':turn_id,'committed':False,'message':'World changed during narration; retry the turn.'})}\n\n"
+                    return
+                # Only actual committed in-world actions advance time; OOC does not.
+                living_state = load_living_world(db, cid, wid)
+                tick_summary = None
                 # Apply all authoritative SQLite mutations together
                 _push_scoped_undo(f"Turn: {body.message[:40]}", undo_before, commit=False)
                 _save_scoped_character(staged_vitals, commit=False)
@@ -1855,9 +2054,46 @@ def build_v2_router(
                     _record_scoped_event(ev_kind, ev_title, ev_detail, ev_payload, commit=False)
                 if active_director is not None:
                     _save_scoped_director(active_director, commit=False)
+                if intent != "ooc":
+                    # Conservative host-owned duration; freeform cannot mint arbitrary elapsed time.
+                    minutes = 2 if intent == "combat" else 5
+                    tick_summary = _advance_gameplay_time(living_state, minutes=minutes, action_id=f"turn:{turn_id}", clocks=clocks)
+                    save_living_world(db, cid, wid, living_state, commit=False)
+                    _save_scoped_clocks(clocks, commit=False)
+                else:
+                    observe("clock", status="skipped", reason="out_of_character")
                 append_session_message(db, cid, wid, "user", body.message, commit=False, legacy_fallback=_is_legacy_default())
                 append_session_message(db, cid, wid, "assistant", full_reply, commit=False, legacy_fallback=_is_legacy_default())
-                new_revision = bump_revision(db, cid, wid, commit=True)
+                new_revision = bump_revision(db, cid, wid, commit=False)
+                turn_rec = TurnRecord(
+                    turn_id=turn_id,
+                    campaign_id=cid,
+                    world_id=wid,
+                    revision=new_revision,
+                    status="committed",
+                    player_id=body.player_id,
+                    player_input=body.message,
+                    dm_reply=full_reply,
+                    intent=intent,
+                    location=active_loc,
+                    hp=staged_vitals.get("hp"),
+                    max_hp=staged_vitals.get("max_hp"),
+                    damage_taken=damage_taken,
+                    player_dead=player_dead,
+                    clocks_ticked=ticked_ids,
+                    check_id=pending_check.check_id if pending_check else None,
+                    roll_summary=roll_outcome.summary if roll_outcome else "",
+                    admitted=False,
+                    committed=True,
+                    indexed=False,
+                    projection_errors=[],
+                )
+                upsert_turn_record(db, turn_rec, commit=False)
+
+                db.commit()
+                observe("commit", revision=new_revision, world_time=living_state.world_time)
+                if tick_summary:
+                    _record_world_tick(tick_summary, "dm_turn")
 
                 # Derived, retryable KG & Vector projections (DND-006)
                 proposal = await evaluate_turn_admission(
@@ -1872,6 +2108,7 @@ def build_v2_router(
                     decision_client=pipeline.decision,
                 )
                 admitted = bool(proposal.promote and proposal.episode is not None)
+                observe("memory_admission", admitted=admitted)
                 indexed = False
                 projection_errors: list[str] = []
                 if admitted and proposal.episode is not None:
@@ -1907,29 +2144,10 @@ def build_v2_router(
                     elif not kg_ok:
                         indexed = False
 
-                turn_rec = TurnRecord(
-                    turn_id=turn_id,
-                    campaign_id=cid,
-                    world_id=wid,
-                    revision=new_revision,
-                    status="committed",
-                    player_id=body.player_id,
-                    player_input=body.message,
-                    dm_reply=full_reply,
-                    intent=intent,
-                    location=active_loc,
-                    hp=staged_vitals.get("hp"),
-                    max_hp=staged_vitals.get("max_hp"),
-                    damage_taken=damage_taken,
-                    player_dead=player_dead,
-                    clocks_ticked=ticked_ids,
-                    check_id=pending_check.check_id if pending_check else None,
-                    roll_summary=roll_outcome.summary if roll_outcome else "",
-                    admitted=admitted,
-                    committed=True,
-                    indexed=indexed,
-                    projection_errors=projection_errors,
-                )
+                observe("memory_projection", status="ok" if indexed else ("warning" if admitted else "skipped"), indexed=indexed, errors=len(projection_errors))
+                turn_rec.admitted = admitted
+                turn_rec.indexed = indexed
+                turn_rec.projection_errors = projection_errors
                 upsert_turn_record(db, turn_rec, commit=True)
 
                 gov_summary = await _run_governance_after_commit(
@@ -1940,9 +2158,12 @@ def build_v2_router(
                     location=active_loc,
                     affected_entities=[body.player_id],
                     source="dm_turn",
+                    tick_summary=tick_summary,
                     discoverable=True,
                 )
                 latest_rev = gov_summary["revision"]
+                turn_rec.response_revision = latest_rev
+                upsert_turn_record(db, turn_rec, commit=True)
                 chips = await pipeline.suggest_actions(full_reply, ruleset)
                 yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': latest_rev, 'committed': True, 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'hp': staged_vitals.get('hp'), 'max_hp': staged_vitals.get('max_hp'), 'damage_taken': damage_taken, 'player_dead': player_dead, 'memory_promoted': admitted, 'admitted': admitted, 'indexed': indexed, 'projection_errors': projection_errors, 'memory_reason': proposal.reason, 'governance': gov_summary})}\n\n"
 
@@ -2078,6 +2299,16 @@ def build_v2_router(
     async def reset_campaign(body: ResetCampaignBody, request: Request):
         _check_invite_token(request)
         cid, wid = _active_ids()
+        # Capture active starter metadata BEFORE clearing session state so Reset
+        # can recompile Stoneglass / Dying Kingdom cleanly instead of reverting to Saltmarsh.
+        prev_bp = _sget("world_blueprint", None)
+        starter_id = ""
+        starter_req = ""
+        if isinstance(prev_bp, dict):
+            meta = prev_bp.get("metadata") or {}
+            starter_id = str(meta.get("starter_id") or "").strip()
+            starter_req = str(meta.get("starter_request_id") or wid).strip()
+
         reset_session_state(
             db,
             cid,
@@ -2087,7 +2318,56 @@ def build_v2_router(
             sync_legacy=_is_legacy_default(),
         )
         kg_removed = memory_hub.reset_campaign_and_world(world_id=wid)
-        return {"ok": True, "campaign_id": cid, "world_id": wid, "kg_removed": kg_removed}
+        reseeded: dict[str, Any] = {"inserted": 0, "skipped": 0, "starter_id": starter_id or None}
+        if body.reseed:
+            try:
+                if starter_id:
+                    from core.starter_adventures import build_starter_blueprint, starter_by_id
+                    from core.world_compiler import compile_blueprint_to_session, project_blueprint_to_kg
+
+                    bp = build_starter_blueprint(starter_id, starter_req or wid, wid)
+                    compile_blueprint_to_session(db, bp, campaign_id=cid, world_id=wid, allow_overwrite=True)
+                    meta = starter_by_id(starter_id) or {}
+                    prologue = str(meta.get("prologue") or "").strip()
+                    if prologue:
+                        replace_session_messages(
+                            db,
+                            cid,
+                            wid,
+                            [{"role": "dm", "content": prologue}],
+                            sync_legacy=_is_legacy_default(),
+                            commit=True,
+                        )
+                    inserted, skipped = project_blueprint_to_kg(bp, memory_hub, campaign_id=cid)
+                    reseeded["recompiled_starter"] = starter_id
+                    reseeded["inserted"] = inserted
+                    reseeded["skipped"] = skipped
+                else:
+                    from core.memory.contracts import HUB_NAMESPACE, KGEdgeContract, NodeType, RelationType, world_namespace
+
+                    w_ns = world_namespace(wid)
+                    skeleton = [
+                        KGEdgeContract(
+                            subject_key="hub:dnd",
+                            subject_label="dnd hub",
+                            subject_type=NodeType.HUB,
+                            relation=RelationType.HAS_WORLD,
+                            object_key=f"world:{wid}",
+                            object_label=f"World: {wid}",
+                            object_type=NodeType.WORLD,
+                            namespace=HUB_NAMESPACE,
+                            source_document="reset_reseed",
+                        ),
+                    ]
+                    inserted, skipped = memory_hub.ingest_contract_edges(
+                        skeleton,
+                        export_namespaces=[HUB_NAMESPACE, w_ns, f"dnd:campaign:{cid}"],
+                    )
+                    reseeded["inserted"] = inserted
+                    reseeded["skipped"] = skipped
+            except Exception as exc:
+                reseeded["error"] = str(exc)
+        return {"ok": True, "campaign_id": cid, "world_id": wid, "kg_removed": kg_removed, "reseeded": reseeded}
 
     @router.get("/dm/session")
     async def get_saved_session():
@@ -2424,8 +2704,67 @@ def build_v2_router(
                 sync_legacy=_is_legacy_default(),
                 commit=False,
             )
+
+        undone_event_ids: list[str] = []
+        if "living_world" in state:
+            try:
+                current_lw = load_living_world(db, cid, wid)
+                before_lw = WorldSimulationState.model_validate(state["living_world"])
+                before_ids = {e.event_id for e in before_lw.resolved_events} | {e.event_id for e in before_lw.pending_events}
+                after_ids = {e.event_id for e in current_lw.resolved_events} | {e.event_id for e in current_lw.pending_events}
+                undone_event_ids = sorted(after_ids - before_ids)
+                save_living_world(db, cid, wid, before_lw, commit=False)
+                _sset("governance_cognition", state.get("governance_cognition", {}), commit=False)
+                _sset("governance_activities", state.get("governance_activities", []), commit=False)
+                if "stoneglass_progress" in state:
+                    _sset("stoneglass_progress", state["stoneglass_progress"], commit=False)
+            except Exception:
+                pass
+        if "discovery_state" in state:
+            try:
+                save_discovery(db, cid, wid, DiscoveryState.model_validate(state["discovery_state"]), commit=False)
+            except Exception:
+                pass
+
+        # Bump branch generation and supersede any pending outbox projections from the undone turn
+        from core.governance.gateway import invalidate_branch_outbox
+        from core.session_store import bump_branch_generation
+
+        new_branch_gen = bump_branch_generation(db, cid, wid, commit=False)
+        superseded_outbox = invalidate_branch_outbox(db, cid, wid, new_branch_gen, commit=False)
         new_rev = bump_revision(db, cid, wid, commit=True)
-        return {"undone": entry["label"], "ts": entry["ts"], "revision": new_rev}
+
+        # Best-effort KG retraction for statements tagged with the undone turn's event IDs
+        kg_retracted = 0
+        if undone_event_ids and memory_hub is not None:
+            try:
+                scope = _active_scope()
+                kernel = getattr(scope, "kernel", None) or getattr(memory_hub, "kernel", None)
+                if kernel is not None and hasattr(kernel, "graph"):
+                    undo_set = set(undone_event_ids)
+                    stmt_ids_to_retract = []
+                    for sid, st in list(getattr(kernel.graph, "_statements", {}).items()):
+                        props = getattr(st, "properties", None) or {}
+                        if str(props.get("event_id") or "") in undo_set:
+                            stmt_ids_to_retract.append(sid)
+                    for sid in stmt_ids_to_retract:
+                        if hasattr(kernel, "retract_statement"):
+                            kernel.retract_statement(sid, reason="turn_undo", actor="undo")
+                            kg_retracted += 1
+                    if kg_retracted > 0 and hasattr(memory_hub, "save_networkx_graph"):
+                        memory_hub.save_networkx_graph()
+            except Exception:
+                pass
+
+        return {
+            "undone": entry["label"],
+            "ts": entry["ts"],
+            "revision": new_rev,
+            "branch_generation": new_branch_gen,
+            "superseded_outbox": superseded_outbox,
+            "undone_event_ids": undone_event_ids,
+            "kg_retracted": kg_retracted,
+        }
 
     # ── Speech (ElevenLabs server-side) ──────────────────────────────────────
 
@@ -2689,7 +3028,19 @@ def build_v2_router(
     async def travel_to_location(body: TravelBody, request: Request):
         _check_invite_token(request)
         cid, wid = _active_ids()
+        async with _lock_registry.get(cid, wid):
+            try:
+                return await _execute_travel_locked(body, cid, wid)
+            except Exception:
+                db.rollback()
+                raise
+
+    async def _execute_travel_locked(body, cid, wid, *, turn=None):
+        if (cid, wid) != _active_ids():
+            raise HTTPException(status_code=409, detail="Adventure changed. Reload the scene.")
         rec = _get_session_rec()
+        if any(c.status == "pending" and c.revision == rec.revision for c in load_pending_checks(db, cid, wid).values()):
+            raise HTTPException(status_code=409, detail="Resolve the pending dice check first.")
         if body.expected_revision is not None and body.expected_revision != rec.revision:
             raise HTTPException(
                 status_code=409,
@@ -2699,7 +3050,7 @@ def build_v2_router(
         if not dest:
             raise HTTPException(status_code=400, detail="Destination is required.")
         _, current_loc = _load_player()
-        is_stoneglass = (_sget("starter_run", {}) or {}).get("starter_id") == "open_road"
+        is_stoneglass = bool(_sget("world_blueprint", None) and _load_scoped_character())
         if is_stoneglass and (_load_scoped_character() or {}).get("dead"):
             raise HTTPException(status_code=400, detail="Your hero cannot travel.")
         disc = load_discovery(db, cid, wid)
@@ -2711,6 +3062,7 @@ def build_v2_router(
                 status_code=400,
                 detail=f"'{dest}' is not reachable from '{current_loc}' via known routes.",
             )
+        observe("action", kind="travel")
         _sset("player_location", match, commit=False)
         record_discovery(disc, kind="location", key=match, label=match, source="travel")
         record_discovery(disc, kind="route", key=route_key(current_loc, match), label=f"{current_loc} ↔ {match}", source="travel")
@@ -2719,7 +3071,7 @@ def build_v2_router(
         # DND-013: travel advances deterministic world time by 30 minutes
         living_state = load_living_world(db, cid, wid)
         scoped_clocks = _load_scoped_clocks()
-        tick_summary = advance_world_time(
+        tick_summary = _advance_gameplay_time(
             living_state,
             minutes=30,
             action_id=f"travel:{rec.revision}:{current_loc}->{match}",
@@ -2747,12 +3099,17 @@ def build_v2_router(
                 if entity["kind"] == "npc":
                     record_discovery(disc, kind="npc", key=entity["title"], label=entity["title"], source="arrival")
                 elif entity["kind"] == "creature":
-                    record_discovery(disc, kind="fact", key=f"creature:{entity['id']}", label=entity["title"], source="arrival")
+                    record_discovery(disc, kind="fact", key=f"creature:{entity.get('species_id') or entity['id']}", label=entity["title"], source="arrival")
             save_discovery(db, cid, wid, disc, commit=False)
             description = next((l.get("description", "") for l in (_sget("world_blueprint", {}) or {}).get("locations", []) if l["name"] == match), "")
-            append_session_message(db, cid, wid, "user", f"Travel to {match}.", commit=False)
+            append_session_message(db, cid, wid, "user", turn.player_input if turn else f"Travel to {match}.", commit=False)
             append_session_message(db, cid, wid, "assistant", f"You arrive at {match}. {description}", commit=False)
-        new_rev = bump_revision(db, cid, wid, commit=True)
+        new_rev = bump_revision(db, cid, wid, commit=False)
+        if turn:
+            _record_mechanical_turn(turn, new_rev, f"You arrive at {match}. {description}", match, _load_scoped_character() or {})
+        db.commit()
+        observe("commit", revision=new_rev, world_time=living_state.world_time)
+        _record_world_tick(tick_summary, "travel")
         gov_summary = await _run_governance_after_commit(
             event_id=f"WEV-TRV-{new_rev}-{match[:16].replace(' ', '_')}",
             kind="player_action",
@@ -2761,8 +3118,12 @@ def build_v2_router(
             location=match,
             affected_entities=["player_1"],
             source="travel",
+            tick_summary=tick_summary,
             discoverable=True,
         )
+        if turn:
+            turn.response_revision = gov_summary["revision"]
+            upsert_turn_record(db, turn)
         return {
             "ok": True,
             "from": current_loc,
@@ -2891,7 +3252,7 @@ def build_v2_router(
             "world_time": lw.world_time,
             "rng_seed": lw.rng_seed,
             "pending_events": len(lw.pending_events),
-            "resolved_events": [e.model_dump() for e in lw.resolved_events[-15:] if e.discoverable],
+            "resolved_events": [e.model_dump(exclude={"canon_effect", "branch_generation"}) for e in lw.resolved_events[-15:] if e.discoverable],
             "last_tick_summary": lw.last_tick_summary,
         }
 
@@ -2902,7 +3263,7 @@ def build_v2_router(
         lw = load_living_world(db, cid, wid)
         clocks = _load_scoped_clocks()
         action_id = (body.action_id or f"wait:{uuid.uuid4().hex[:8]}").strip()
-        summary = advance_world_time(
+        summary = _advance_gameplay_time(
             lw,
             minutes=max(0, body.minutes),
             action_id=action_id,
@@ -2915,12 +3276,15 @@ def build_v2_router(
         rev = bump_revision(db, cid, wid, commit=True) if not summary.get("skipped_duplicate") else _get_session_rec().revision
         gov_summary: dict[str, Any] = {"skipped": "duplicate_action_id"}
         if not summary.get("skipped_duplicate"):
+            observe("commit", revision=rev, world_time=lw.world_time)
+            _record_world_tick(summary, "world_wait")
             gov_summary = await _run_governance_after_commit(
                 event_id=f"WEV-WAIT-{action_id[:24]}",
                 kind="clock_consequence",
                 title=f"World advanced +{max(0, body.minutes)}m",
                 detail=f"Time elapsed to {lw.world_time}.",
                 source="world_wait",
+                tick_summary=summary,
                 discoverable=False,
             )
             rev = _get_session_rec().revision
@@ -3065,7 +3429,8 @@ def build_v2_router(
         clocks = _load_scoped_clocks()
         action_id = (body.action_id or f"rest:{uuid.uuid4().hex[:8]}").strip()
         minutes = 60 if body.kind == "short" else 480
-        summary = advance_world_time(lw, minutes=minutes, action_id=action_id, clocks=clocks)
+        observe("action", kind="rest", minutes=minutes)
+        summary = _advance_gameplay_time(lw, minutes=minutes, action_id=action_id, clocks=clocks)
         char = _load_scoped_character() or {"name": "Adventurer", "hp": 20, "max_hp": 20}
         if not summary.get("skipped_duplicate") and not char.get("dead"):
             max_hp = int(char.get("max_hp") or 20)
@@ -3075,6 +3440,11 @@ def build_v2_router(
         save_living_world(db, cid, wid, lw, commit=False)
         _save_scoped_clocks(clocks, commit=False)
         rev = bump_revision(db, cid, wid, commit=True) if not summary.get("skipped_duplicate") else _get_session_rec().revision
+        if not summary.get("skipped_duplicate"):
+            observe("commit", revision=rev, world_time=lw.world_time)
+            _record_world_tick(summary, "rest")
+            await _run_governance_after_commit(event_id=f"WEV-REST-{action_id}", kind="clock_consequence", title="Party rested", detail=f"Time elapsed to {lw.world_time}.", source="rest", discoverable=False, tick_summary=summary)
+            rev = _get_session_rec().revision
         return {"ok": True, "kind": body.kind, "hp": char.get("hp"), "max_hp": char.get("max_hp"), "world_time": lw.world_time, "revision": rev, "summary": summary}
 
     @router.post("/encounters/resolve")
@@ -3102,12 +3472,14 @@ def build_v2_router(
             damage_on_fail=body.damage_on_fail,
             plot_armor=(ruleset.stakes == "plot_armor"),
         )
+        observe("action", status="skipped" if result.already_resolved else "ok", kind="encounter", outcome=body.outcome)
         if not result.already_resolved:
             _save_scoped_character(new_char, commit=False)
             _sset("player_gold", new_gold, commit=False)
             _sset("resolved_encounters", resolved_ids, commit=False)
             _record_scoped_event("encounter", f"Encounter {body.outcome}: {body.encounter_id}", f"XP +{result.xp_awarded}, Gold +{result.gold_awarded}, Damage {result.damage_taken}", result.model_dump(), commit=False)
             rev = bump_revision(db, cid, wid, commit=True)
+            observe("commit", revision=rev, world_time=load_living_world(db,cid,wid).world_time)
             gov_summary = await _run_governance_after_commit(
                 event_id=f"WEV-ENC-{body.encounter_id}",
                 kind="player_action",
@@ -3133,6 +3505,207 @@ def build_v2_router(
         return {**info, "revision": rev}
 
     # ── P4: Staged World Genesis & Compiler (DND-023 – DND-030) ──────────────
+
+    # Guided creation uses persisted drafts, not the legacy one-click generator.
+    def _creation_catalog():
+        from core.catalog_db import CatalogDB
+        from pathlib import Path
+        catalog = CatalogDB(db_path=Path(data_root) / "catalog.db" if data_root else None)
+        if not catalog.get("cat:material:salt_timber"):
+            catalog.seed_curated_fantasy_vocabulary()
+        return catalog
+
+    def _draft_response(draft, catalog):
+        from core.world_creation_draft import derive_next_questions
+        return {**draft.public_summary(), "questions": derive_next_questions(draft, catalog_db=catalog),
+                "lore_conflicts": [f.model_dump() for f in draft.extracted_lore_facts if f.conflict]}
+
+    @router.post("/creation/drafts")
+    async def create_world_draft(request: Request):
+        from core.world_creation_draft import create_draft, save_draft
+        _check_invite_token(request)
+        body = await request.json()
+        try:
+            draft = create_draft(campaign_id=_active_ids()[0], genre_template_id=body.get("genre", "heroic"),
+                                 branch_mode=body.get("branch_mode", "standard"), concept=body.get("concept", ""),
+                                 style=body.get("style", ""), seed=int(body.get("seed", 2026)))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        save_draft(db, draft.campaign_id, draft)
+        return _draft_response(draft, _creation_catalog())
+
+    def _get_creation_draft(draft_id):
+        from core.world_creation_draft import load_draft
+        draft = load_draft(db, _active_ids()[0], draft_id)
+        if draft is None:
+            raise HTTPException(404, "Creation draft not found")
+        return draft
+
+    @router.get("/creation/drafts/{draft_id}")
+    async def read_world_draft(draft_id: str, request: Request):
+        _check_invite_token(request)
+        return _draft_response(_get_creation_draft(draft_id), _creation_catalog())
+
+    @router.patch("/creation/drafts/{draft_id}")
+    async def edit_world_draft(draft_id: str, request: Request):
+        from core.world_creation_draft import update_decision, save_draft, import_lore_markdown
+        from core.fantasy_constraints import WorldConstraints
+        _check_invite_token(request)
+        draft = _get_creation_draft(draft_id)
+        body = await request.json()
+        if body.get("expected_hash") != draft.draft_hash():
+            raise HTTPException(409, "Draft changed; reload before editing")
+        try:
+            for key, answer in body.get("decisions", {}).items():
+                if key not in draft.decisions or answer["status"] not in ("defined", "delegated", "excluded", "inherited"):
+                    raise ValueError("Unsupported creation decision")
+                if key != "magic_tradition" and answer["status"] == "excluded":
+                    raise ValueError("The current world generator requires a region, settlement, factions and tone")
+                val = answer.get("value") or draft.decisions[key].value
+                draft = update_decision(draft, key, status=answer["status"], value=val)
+            if "constraints" in body:
+                draft.constraints = WorldConstraints.model_validate({**draft.constraints.model_dump(), **body["constraints"]})
+                if "magic" in draft.constraints.excluded_categories or "magic_traditions" in draft.constraints.excluded_categories:
+                    draft = update_decision(draft, "magic_tradition", status="excluded", origin="constraint")
+                draft.revision += 1
+            if "lore" in body:
+                draft = import_lore_markdown(draft, body["lore"])["draft"]
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        save_draft(db, draft.campaign_id, draft)
+        return _draft_response(draft, _creation_catalog())
+
+    @router.post("/creation/drafts/{draft_id}/hero-options")
+    async def creation_hero_options(draft_id: str, request: Request):
+        from core.world_creation_draft import build_approved_blueprint
+        from core.world_aware_hero import get_world_hero_options
+        _check_invite_token(request)
+        draft = _get_creation_draft(draft_id)
+        body = await request.json()
+        if body.get("expected_hash") != draft.draft_hash():
+            raise HTTPException(409, "Draft changed; review again")
+        try:
+            bp = build_approved_blueprint(draft, catalog_db=_creation_catalog(), world_id=draft.draft_id.lower())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        scoped_set(db, draft.campaign_id, "__creation_drafts__", f"review:{draft_id}", {"hash":draft.draft_hash(), "blueprint":bp.model_dump()})
+        return {"options": get_world_hero_options(bp), "summary": bp.safe_summary()}
+
+    @router.post("/creation/drafts/{draft_id}/launch")
+    async def launch_world_draft(draft_id: str, request: Request):
+        from core.world_creation_draft import build_approved_blueprint
+        from core.world_aware_hero import build_random_hero, validate_hero_for_world
+        from core.world_compiler import compile_blueprint_to_session
+        from core.mechanics.inventory import InventoryItem
+        _check_invite_token(request)
+        draft = _get_creation_draft(draft_id)
+        body = await request.json()
+        if body.get("expected_hash") != draft.draft_hash():
+            raise HTTPException(409, "Draft changed; review again")
+        cid, wid = draft.campaign_id, draft.draft_id.lower()
+        try:
+            from core.world_blueprint import WorldBlueprint
+            reviewed = scoped_get(db, cid, "__creation_drafts__", f"review:{draft_id}", None)
+            if not reviewed or reviewed["hash"] != draft.draft_hash():
+                raise ValueError("Review the current world before launching")
+            bp = WorldBlueprint.model_validate(reviewed["blueprint"])
+            hero = build_random_hero(bp, seed=draft.seed, name=str(body.get("name") or "Rowan Vale")[:80])
+            if body.get("race"):
+                hero.race = body["race"]
+            if body.get("character_class"):
+                hero.character_class = body["character_class"]
+            validation = validate_hero_for_world(hero, bp)
+            if not validation["valid"]:
+                raise ValueError("; ".join(validation["errors"]))
+            compiled = compile_blueprint_to_session(db, bp, campaign_id=cid, world_id=wid, commit=False)
+            gear = [InventoryItem(id=f"{wid}-{t.template_id}", name=t.name, item_category=t.item_category,
+                        weight=t.weight, slot=t.slot, stat_modifiers=t.stat_modifiers, damage_dice=t.damage_dice)
+                    for t in bp.item_templates if t.name in hero.equipment]
+            hero.equipment = [i.name for i in gear]
+            scoped_set(db, cid, wid, "active_character", hero.model_dump(), commit=False)
+            scoped_set(db, cid, wid, "hero_id", validation["hero_id"], commit=False)
+            scoped_set(db, cid, wid, "inventory_items", [i.model_dump() for i in gear], commit=False)
+            bump_revision(db, cid, wid, commit=True)
+        except FileExistsError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except Exception:
+            db.rollback()
+            raise
+        rec = set_active_session(db, cid, wid)
+        _switch_scope(cid, wid)
+        return {"compiled": compiled, "summary": bp.safe_summary(), "session": _menu_session(rec)}
+
+    def _local_author_grant(request):
+        from core.authoring_modes import make_author_grant
+        # Author editing is deliberate local-host activity, not a player-supplied mode.
+        _check_invite_token(request)
+        if request.client is None or request.client.host not in ("127.0.0.1", "::1") or any(
+            request.headers.get(h) for h in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip")
+        ):
+            raise HTTPException(403, "World-author access requires a direct local host connection")
+        cid, wid = _active_ids()
+        rec = _get_session_rec()
+        return make_author_grant(cid, wid, rec.branch_generation)
+
+    def _author_item_plan(grant, body):
+        import hashlib
+        from core.authoring_modes import authorize_content_proposal
+        from core.world_blueprint import WorldBlueprint, ItemTemplate, stable_id
+        from core.fantasy_constraints import WorldConstraints, migrate_world_laws_to_constraints
+        allowed, reason = authorize_content_proposal(grant, action="create_content")
+        if not allowed:
+            raise HTTPException(403, reason)
+        raw = scoped_get(db, grant.campaign_id, grant.world_id, "world_blueprint", None)
+        if not raw:
+            raise HTTPException(404, "Compile a world before authoring new content")
+        bp = WorldBlueprint.model_validate(raw)
+        data = body.get("item", {})
+        try:
+            name = str(data.get("name", "")).strip()
+            if not name or len(name) > 80:
+                raise ValueError("Name must be 1-80 characters")
+            item = ItemTemplate.model_validate({**data, "name":name, "template_id":stable_id("ITM", grant.world_id, name.casefold())})
+            if any(t.name.casefold() == name.casefold() for t in bp.item_templates):
+                raise ValueError("This item name already exists in this world")
+            constraints = WorldConstraints.model_validate(bp.metadata["constraints"]) if "constraints" in bp.metadata else migrate_world_laws_to_constraints(bp.laws)
+            excluded = {c.lower() for c in constraints.excluded_categories}
+            if item.item_category not in constraints.allowed_equipment_categories or excluded & {"items",item.item_category,item.item_category+"s"}:
+                raise ValueError("Item category is not allowed in this world")
+            bp.item_templates.append(item)
+            if errors := bp.validate_integrity():
+                raise ValueError("; ".join(errors))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        revision = _get_session_rec().revision
+        payload = {"item":item.model_dump(),"campaign_id":grant.campaign_id,"world_id":grant.world_id,
+                   "branch":grant.branch_generation,"revision":revision}
+        plan_hash = hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
+        return bp, item, plan_hash
+
+    @router.post("/author/items/preview")
+    async def author_item_preview(request: Request):
+        grant = _local_author_grant(request)
+        _, item, plan_hash = _author_item_plan(grant, await request.json())
+        return {"item":item.model_dump(),"plan_hash":plan_hash,"revision":_get_session_rec().revision}
+
+    @router.post("/author/items/apply")
+    async def author_item_apply(request: Request):
+        from core.template_inheritance import create_local_template, save_world_template
+        grant = _local_author_grant(request)
+        body = await request.json()
+        bp, item, plan_hash = _author_item_plan(grant, body)
+        if body.get("plan_hash") != plan_hash:
+            raise HTTPException(409, "Author proposal changed; preview again")
+        cid, wid = grant.campaign_id, grant.world_id
+        template = create_local_template(world_id=wid, node_type="Item", category=item.item_category, label=item.name, properties=item.model_dump(), source_provenance=f"author:{plan_hash}")
+        template.world_template_id = f"{wid}:{item.template_id}"
+        save_world_template(db, cid, wid, template, commit=False)
+        scoped_set(db, cid, wid, "world_blueprint", bp.model_dump(), commit=False)
+        rev = bump_revision(db, cid, wid, commit=True)
+        return {"created":item.template_id,"revision":rev,"visibility":"world_local"}
 
     @router.post("/genesis/run")
     async def genesis_run_route(body: GenesisRunBody, request: Request):
@@ -3229,27 +3802,20 @@ def build_v2_router(
             detail = materialize_location_detail(bp, manifest, body.location_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        from core.governance.integration import load_switches
         from core.governance.jurisdiction import CreativeJurisdictionGuard
-
-        switches = load_switches(db, cid, wid)
-        jurisdiction_status = "bypassed"
-        if switches.use_creative_jurisdiction:
-            j_ok, j_msg, _ = CreativeJurisdictionGuard().materialize(
-                db,
-                cid,
-                wid,
-                entity_id=body.location_id,
-                new_facts={"child_ids": list(detail.child_ids), "features": list(detail.features)},
-                target_tier="established",
-            )
-            if not j_ok:
-                raise HTTPException(status_code=409, detail=j_msg)
-            jurisdiction_status = j_msg
+        # Canon integrity cannot be disabled by an agent-ablation switch.
+        j_ok, jurisdiction_status, _ = CreativeJurisdictionGuard().materialize(
+            db, cid, wid, entity_id=body.location_id,
+            new_facts={"child_ids": list(detail.child_ids), "features": list(detail.features)},
+            target_tier="established", commit=False,
+        )
+        if not j_ok:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=jurisdiction_status)
         scoped_set(db, cid, wid, "materialization_manifest", manifest.model_dump(), commit=False)
         scoped_set(db, cid, wid, "world_blueprint", bp.model_dump(), commit=True)
         out = detail.model_dump()
-        out["jurisdiction"] = jurisdiction_status
+        out["jurisdiction"] = "established"  # stable on repeated materialization requests
         return out
 
     # Local-first NOESIS Asset Workshop. All record and binary routes use the
@@ -3417,26 +3983,54 @@ def build_v2_router(
 
         _check_invite_token(request)
         cid, wid = _active_ids()
+        from core.switch_manifest import get_switch_manifest
         rt = NoesisGovernanceRuntime(switches=load_switches(db, cid, wid))
-        return rt.status_report(db, cid, wid)
+        return {**rt.status_report(db, cid, wid), "manifest": get_switch_manifest(load_switches(db, cid, wid))}
 
     @router.post("/governance/switches")
     async def governance_update_switches(request: Request):
-        from core.governance.integration import NoesisGovernanceRuntime, save_switches
-        from core.governance.switches import GovernanceSwitches
+        from core.governance.integration import NoesisGovernanceRuntime, save_switches, load_switches
+        from core.switch_manifest import validate_switch_update, get_switch_manifest
 
         _check_invite_token(request)
         cid, wid = _active_ids()
         body = await request.json()
-        try:
-            switches = GovernanceSwitches.model_validate(body)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        save_switches(db, cid, wid, switches, commit=True)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected a switch configuration object")
+        expected_hash = body.pop("expected_hash", None)
+        expected_campaign = body.pop("expected_campaign_id", cid)
+        expected_world = body.pop("expected_world_id", wid)
+        if (expected_campaign, expected_world) != (cid, wid) or _active_ids() != (cid, wid):
+            raise HTTPException(status_code=409, detail="Active world changed; refresh before changing authority.")
+        ok, reason, switches = validate_switch_update(load_switches(db, cid, wid), body, expected_hash=expected_hash)
+        if not ok:
+            raise HTTPException(status_code=409 if reason.startswith("stale_switch_hash") else 400, detail=reason)
+        save_switches(db, cid, wid, switches, commit=False)
+        scoped_set(db, cid, wid, "governance_switch_manifest", get_switch_manifest(switches), commit=True)
         rt = NoesisGovernanceRuntime(switches=switches)
-        return rt.status_report(db, cid, wid)
+        return {**rt.status_report(db, cid, wid), "manifest": get_switch_manifest(switches)}
 
     # ── Hidden Diagnostics Analytics & Trace Timeline (invite-token guarded) ──
+
+    @router.get("/diagnostics/architecture")
+    async def diagnostics_architecture(request: Request, limit: int = 40):
+        from core.architecture_observer import architecture_snapshot
+        _check_diagnostics_access(request)
+        cid, wid = _active_ids()
+        rec = _get_session_rec()
+        from core.governance.integration import load_switches
+        from core.switch_manifest import compute_switch_hash
+        sw = load_switches(db, cid, wid)
+        snapshot = architecture_snapshot(campaign_id=cid, world_id=wid, branch=rec.branch_generation,
+                                     revision=rec.revision, world_time=load_living_world(db,cid,wid).world_time, limit=limit)
+        from core.ecology import ecology_snapshot
+        from core.governance.cognition import load_cognition_profiles
+        snapshot["ecology"] = ecology_snapshot(load_living_world(db,cid,wid), load_cognition_profiles(db,cid,wid))
+        snapshot["authority"] = {"mode":sw.mode, "config_hash":compute_switch_hash(sw),
+                                 "actor":{"configured":sw.actor_authority, "effective":sw.autonomous_owner("actor")},
+                                 "faction":{"configured":sw.faction_authority, "effective":sw.autonomous_owner("faction")},
+                                 "epoch":load_living_world(db,cid,wid).autonomous_epoch}
+        return snapshot
 
     @router.get("/diagnostics/analytics")
     async def diagnostics_analytics(request: Request, limit: int = 60, window: str = "7d", bucket: str = "hour"):
@@ -3461,7 +4055,7 @@ def build_v2_router(
             "campaign_id": cid,
             "world_id": wid,
             "diagnostics_db": str(resolve_diagnostics_db_path()),
-            "analytics": trace_store.analytics_snapshot(mem_calls, window=window, bucket=bucket),
+            "analytics": trace_store.analytics_snapshot(mem_calls, window=window, bucket=bucket, campaign_id=cid, world_id=wid),
             "traces": trace_store.list_traces(limit=limit),
             "llm_calls": calls_out,
             "llm_status": llm_router.status(),
@@ -3597,6 +4191,20 @@ def build_v2_router(
         except Exception as exc:
             kg_stats = {"error": str(exc)}
 
+        blueprint = _sget("world_blueprint", {}) or {}
+        locations = [{k: loc.get(k) for k in ("location_id", "parent_id", "name", "tier", "kind", "description")}
+                     for loc in blueprint.get("locations", [])]
+        routes = [{k: route.get(k) for k in ("from_id", "to_id", "travel_minutes", "hazard")}
+                  for route in blueprint.get("routes", [])]
+        if not locations:
+            notes = _load_scoped_director()
+            if notes:
+                locations = [{"location_id": loc.name, "name": loc.name, "kind": loc.kind,
+                              "description": loc.description} for loc in notes.locations]
+                routes = [{"from_id": loc.name, "to_id": peer} for loc in notes.locations for peer in loc.connected_to]
+        _, player_location = _load_player()
+        from core.ecology import ecology_snapshot
+
         return {
             "ok": True,
             "runtime": {
@@ -3633,6 +4241,18 @@ def build_v2_router(
                 "diagnostics_db": diag_info,
             },
             "kg_stats": kg_stats,
+            "world_observer": {
+                "layout": "topology_only", "locations": locations, "routes": routes,
+                "player_location": player_location, "world_time": lw.world_time,
+                "ecology": ecology_snapshot(lw, profiles),
+                "pending_events": [event.model_dump() for event in lw.pending_events],
+                "resolved_events": [event.model_dump() for event in lw.resolved_events],
+                "quests": [quest.model_dump() for quest in lw.quest_records],
+                "factions": [faction.model_dump() for faction in lw.faction_states],
+                "clocks": [clock.model_dump() for clock in _load_scoped_clocks()],
+                "actors": [{"actor_id": actor.npc_id, "name": actor.name, "location": actor.location,
+                            "role": actor.role, "status": actor.status} for actor in lw.npc_actors],
+            },
             "agents": {
                 "switches": switches.model_dump(),
                 "receipts": [r.model_dump() for r in receipts[-40:]][::-1],

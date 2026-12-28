@@ -73,6 +73,7 @@ class TurnRecord(BaseModel):
     clocks_ticked: list[str] = Field(default_factory=list)
     check_id: str | None = None
     roll_summary: str = ""
+    response_revision: int | None = None  # final revision after governed follow-up
     # DND-006: expose admitted vs committed vs indexed separately
     admitted: bool = False
     committed: bool = False
@@ -192,6 +193,11 @@ SESSION_STATE_KEYS = (
     "governance_activities",
     "governance_jurisdiction",
     "governance_switches",
+    "governance_switch_manifest",
+    "hero_id",
+    "world_template_snapshots",
+    "world_content_instances",
+    "canon_amendments",
 )
 
 
@@ -245,6 +251,7 @@ def ensure_session_record(
     world_id: str,
     *,
     label: str = "",
+    commit: bool = True,
 ) -> SessionRecord:
     cid = slug_id(campaign_id)
     wid = slug_id(world_id)
@@ -256,7 +263,9 @@ def ensure_session_record(
     else:
         rec = SessionRecord(campaign_id=cid, world_id=wid, label=label or f"{cid} / {wid}")
         reg[skey] = rec.model_dump()
-        save_registry(db, reg)
+        _raw_set_no_commit(db, _REGISTRY_KEY, reg)
+        if commit:
+            db.commit()
     return rec
 
 

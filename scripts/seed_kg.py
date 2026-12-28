@@ -635,13 +635,46 @@ def collect_seed_edges(
     return edges, counts
 
 
+def _edges_to_catalog_entries(edges: list[KGEdgeContract]) -> list[dict[str, Any]]:
+    """Convert ``dnd:catalog`` ``KGEdgeContract`` items into relational ``CatalogDB`` rows."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for e in edges:
+        if e.namespace != CATALOG_NAMESPACE:
+            continue
+        if e.object_type in (NodeType.HUB, NodeType.CATEGORY):
+            continue
+        cid = str(e.object_key or "").strip()
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        out.append(
+            {
+                "catalog_id": cid,
+                "node_type": e.object_type.value if hasattr(e.object_type, "value") else str(e.object_type),
+                "label": e.object_label,
+                "source_document": e.source_document or "srd",
+                "genre": str((e.properties or {}).get("genre") or "fantasy").lower(),
+                "properties": dict(e.properties or {}),
+                "visibility": "shared",
+            }
+        )
+    return out
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Seed the D&D KGK knowledge graph idempotently.")
+    parser = argparse.ArgumentParser(description="Seed the D&D catalog.db and lean KGK world skeleton idempotently.")
     parser.add_argument("--campaign-id", default="default")
     parser.add_argument("--world-id", default="default")
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--datasets-dir", default="docs/datasets")
     parser.add_argument("--archetypes", type=int, default=25)
+    parser.add_argument(
+        "--catalog-mode",
+        choices=("sql", "kg"),
+        default="sql",
+        help="Where to write static catalog entries: 'sql' (<data-dir>/catalog.db, default) or legacy 'kg'.",
+    )
     parser.add_argument("--fetch-srd", action="store_true", help="Download SRD + Open5e JSON cache first.")
     parser.add_argument(
         "--include-third-party",
@@ -661,19 +694,38 @@ def main() -> int:
         archetype_limit=args.archetypes,
         include_third_party=args.include_third_party,
     )
-    print(f"[seed] Prepared {len(edges)} edges: {counts}")
+    catalog_entries = _edges_to_catalog_entries(edges)
+    kg_edges = edges if args.catalog_mode == "kg" else [e for e in edges if e.namespace != CATALOG_NAMESPACE]
+    print(
+        f"[seed] mode={args.catalog_mode} prepared: "
+        f"kg_edges={len(kg_edges)}, catalog_entries={len(catalog_entries)}, counts={counts}"
+    )
     if args.dry_run:
         return 0
+
+    if args.catalog_mode == "sql":
+        from core.catalog_db import CatalogDB
+
+        cat_path = Path(args.data_dir) / "catalog.db"
+        cdb = CatalogDB(db_path=cat_path)
+        n_cat = cdb.upsert_entries(catalog_entries)
+        n_curated = cdb.seed_curated_fantasy_vocabulary()
+        print(f"[seed] Catalog SQL updated: path={cat_path}, upserted={n_cat}, curated_v2={n_curated}")
 
     hub = CampaignMemoryHub(args.campaign_id, data_root=args.data_dir, qdrant_url="")
     try:
         scope = hub.issue_campaign(args.world_id)
+        export_ns = (
+            [HUB_NAMESPACE, CATALOG_NAMESPACE, scope.world_ns, scope.campaign_ns]
+            if args.catalog_mode == "kg"
+            else [HUB_NAMESPACE, scope.world_ns, scope.campaign_ns]
+        )
         inserted, skipped = hub.ingest_contract_edges(
-            edges,
-            export_namespaces=[HUB_NAMESPACE, CATALOG_NAMESPACE, scope.world_ns, scope.campaign_ns],
+            kg_edges,
+            export_namespaces=export_ns,
         )
         print(
-            f"[seed] Done for campaign='{args.campaign_id}' world='{args.world_id}': "
+            f"[seed] KG done for campaign='{args.campaign_id}' world='{args.world_id}': "
             f"inserted={inserted}, skipped={skipped}, graph={hub.graph_path}"
         )
     finally:

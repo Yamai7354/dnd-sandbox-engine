@@ -21,6 +21,10 @@ Complete the architecture first with deterministic substitutes and switches; run
 
 The Notion research establishes design patterns and records some implementations, not proof that every API is integrated or all cognition hypotheses are validated. DND-039 must check actual source and report gaps. Never modify sibling repos or services as a side effect.
 
+## Current integration update (2026-12-28)
+
+Actor/faction authority is mutually exclusive per gameplay tick; both policies share mechanical handlers and epoch limits. Linked local creature actors have individual cognition fed by typed interaction events. See [living world runtime](living-world-runtime.md) and [unified actions](player-action-resolution.md). The original P6-P10 diagrams and limits below are retained as phase context.
+
 ## Architecture
 
 ```mermaid

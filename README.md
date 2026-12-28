@@ -3,12 +3,14 @@
 A text-first, AI-driven RPG prototype: create a world, play a character, take
 free-form actions, resolve risks with rules and dice, and influence persistent
 locations, factions and threats. The current build is a turn-driven narrative
-sandbox, not yet an autonomous world simulation or a full tactical game.
+sandbox with bounded autonomous inhabitants, ecology and factions. Simulation advances on game actions or explicit wait, not wall-clock time.
 
 ## Start here
 
 - [Documentation index](docs/README.md)
 - [Current architecture and turn sequence](docs/architecture.md)
+- [Unified player actions](docs/player-action-resolution.md)
+- [Living world runtime](docs/living-world-runtime.md)
 - [Repository and API map](docs/repository-map.md)
 - [Sandbox game readiness and proposed direction](docs/sandbox-readiness.md)
 - [Implementation backlog](docs/tickets/README.md)

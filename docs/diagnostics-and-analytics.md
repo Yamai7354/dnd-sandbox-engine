@@ -15,7 +15,10 @@ When `DND_INVITE_TOKEN` is configured, both the UI and API endpoints require the
 ```mermaid
 flowchart LR
     Action["Player action (turn, travel, wait, encounter, scene)"] --> Route["FastAPI v2 route"]
-    Route --> LLM["ModelRouter (generate_text / stream)"]
+    Route --> Resolve["Explicit action resolution"]
+    Resolve -->|"Matched"| Mechanics["Shared mechanical executor"]
+    Mechanics --> GameDB
+    Resolve -->|"Narrative"| LLM["ModelRouter (generate_text / stream)"]
     LLM -->|"finish_reason, tokens, ttft_ms"| Store["DiagnosticTraceStore"]
     Route -->|"canonical commit"| GameDB["dnd_state.db"]
     Route --> Gov["NoesisGovernanceRuntime"]
@@ -26,6 +29,8 @@ flowchart LR
     Outbox -.->|"idempotent async replay"| KGK["kgk.db"]
     Gov -.->|"governance_dispatch anchor"| Store
     Store --> DiagDB["data/diagnostics.db (WAL)"]
+    Resolve -.->|"action_resolution checkpoint"| Store
+    Mechanics -.->|"action and world tick checkpoints"| Store
     DiagDB --> API["GET /api/v2/diagnostics/analytics"]
     API --> UI["Hidden DiagnosticsPanel (SVG charts)"]
 ```
@@ -68,3 +73,7 @@ Override the path with `DND_DIAGNOSTICS_DB` (used by isolated tests to stay in `
 - **`llm_generate` / `llm_stream`:** `task_type`, `model`, `finish_reason` (`stop`, `length`, `error`), `truncated`, `max_tokens`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `ttft_ms`, `duration_ms`, `error_type`, `error`.
 - **`governance_dispatch`:** `mode`, `enqueued`, `selected`, `deferred`, `proposals_committed`, `domain_proposals_committed`, `actor_proposals_committed`, `proposals_rejected`, `rejected`, `shadow_logged`, `actor_decisions`, `projected`, `revision`, `duration_ms`, and exceptions.
 - **Player-facing scrubbing:** Gameplay routes (`POST /dm/turn/stream`, `/travel`, `/world/wait`, `/encounters/resolve`, `/scene/interact`) return **only** `{"enabled", "mode", "revision"}`—never internal diagnostics, errors, or actor intentions.
+
+## Architecture execution inspector
+
+GET /api/v2/diagnostics/architecture exposes scoped, branch-aware trace checkpoints, expected paths and reviewed audit gaps. Chat action resolution distinguishes matched mechanics, clarification, and narrative. The inspector also exposes actor/faction ownership switches, counterfactual comparison and the ecology population/linked-individual view. See [player actions](player-action-resolution.md) and [living world](living-world-runtime.md). Polling is read-only; missing anchors are not proof of success or failure.

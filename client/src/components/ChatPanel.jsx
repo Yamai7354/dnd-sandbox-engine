@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { ArrowRight, BookOpen, Compass, Dices, Heart, Lightbulb, ChevronDown, ChevronUp } from 'lucide-react';
+import { ArrowRight, BookOpen, Compass, Dices, Heart, Lightbulb, ChevronDown, ChevronUp, RotateCcw, RefreshCw } from 'lucide-react';
+import AmbientAudioToggle from "./AmbientAudioToggle";
 import { VoiceMicButton, SpeakButton } from './VoiceControls';
 import { apiHeaders } from '../apiHeaders';
 import SceneArtwork from './SceneArtwork';
@@ -230,12 +231,61 @@ export default function ChatPanel({ onStateChanged, onBusyChange, refreshKey = 0
     } catch (err) {setError(err.message);try{await reloadSession();}catch{/* keep authoritative last view */}}
     finally {busyRef.current=false;setLoading(false);}
   };
+  const lastUserMsg = [...messages].reverse().find(m => m.role === 'user' && m.content?.trim())?.content || '';
+  const handleRegenerateTurn = async () => {
+    if (!lastUserMsg || loading || pendingRoll || initializing || playerDead || busyRef.current) return;
+    busyRef.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const res = await fetch('/api/v2/dm/undo', { method: 'POST', headers: apiHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Could not undo turn (HTTP ${res.status}).`);
+      await reloadSession();
+      onStateChanged?.();
+    } catch (err) {
+      setError(err.message || 'Could not regenerate turn.');
+      busyRef.current = false;
+      setLoading(false);
+      return;
+    }
+    busyRef.current = false;
+    setLoading(false);
+    await handleSend(lastUserMsg);
+  };
+  const handleResetWorld = async () => {
+    if (loading || initializing || busyRef.current) return;
+    if (!window.confirm('Reset this world and regenerate its seed skeleton? Current story progress in this slot will be cleared.')) return;
+    busyRef.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const res = await fetch('/api/v2/dm/reset', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ clear_lore: true, clear_character: false, reseed: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Reset failed (HTTP ${res.status}).`);
+      setMessages([]);
+      setSuggestions([]);
+      setPendingRoll(null);
+      setShowHistory(false);
+      await reloadSession();
+      onStateChanged?.();
+    } catch (err) {
+      setError(err.message || 'Could not reset world.');
+    } finally {
+      busyRef.current = false;
+      setLoading(false);
+    }
+  };
   const last = messages.length-1;
   const sceneStart = last >= 0 && messages[last]?.role==='dm' && messages[last-1]?.role==='user' ? last-1 : Math.max(0,last);
   const visibleMessages = showHistory ? messages : messages.slice(sceneStart);
   const hasEarlier = sceneStart > 0;
   const ready = !loading && !pendingRoll && !initializing && !playerDead;
-  const localWorld = starterId==='open_road' && !showHistory && !initializing && !playerDead;
+  const localWorld = (starterId==='open_road'||starterId==='dying_kingdom'||genre==='Custom world') && !showHistory && !initializing && !playerDead;
   const toggleHistory = () => {setShowHistory(v=>!v); scrollRef.current?.scrollTo(0,0);};
   return (
     <section className="scene-reader" aria-label="Adventure scene">
@@ -245,6 +295,8 @@ export default function ChatPanel({ onStateChanged, onBusyChange, refreshKey = 0
           {localWorld && <button type="button" className="quiet-button nearby-jump" aria-label="Jump to nearby objects" onClick={()=>scrollRef.current?.querySelector('.nearby-world')?.scrollIntoView({block:'start',behavior:'instant'})}><Compass size={16}/><span>Nearby</span></button>}
           <span className={'health-indicator'+(playerDead?' health-dead':'')} title={'Health '+hp+' of '+maxHp}><Heart size={16}/><span>{hp}<span className="muted"> / {maxHp}</span></span></span>
           <button className="quiet-button dice-toggle" type="button" aria-pressed={autoRoll} disabled={loading || !!pendingRoll} title="Toggle automatic dice" onClick={()=>setAutoRoll(prev=>{localStorage.setItem('dnd_auto_roll',String(!prev));return !prev;})}><Dices size={17}/><span>{autoRoll?'Auto dice':'Manual dice'}</span></button>
+          <button className="quiet-button" type="button" disabled={!ready || !lastUserMsg} title="Undo and regenerate the last turn" aria-label="Regenerate turn" onClick={handleRegenerateTurn}><RefreshCw size={15}/><span>Regenerate</span></button>
+          <button className="quiet-button" type="button" disabled={loading || initializing} title="Reset world and regenerate seed skeleton" aria-label="Reset world" onClick={handleResetWorld}><RotateCcw size={15}/><span>Reset</span></button>
         </div>
       </header>
       <div className="scene-scroll" ref={scrollRef}>
@@ -278,6 +330,7 @@ export default function ChatPanel({ onStateChanged, onBusyChange, refreshKey = 0
       </div>
       <footer className="action-footer">
         <div className="action-column">
+          <AmbientAudioToggle/>
           {pendingRoll && <div className="roll-request"><Dices size={22}/><div><strong>{pendingRoll.label}</strong><small>{pendingRoll.dc != null?'Difficulty '+pendingRoll.dc:'Ability check'}{pendingRoll.advantage?' · '+pendingRoll.advantage:''}</small></div><button type="button" className="primary-action" onClick={handleRollPending} disabled={loading}>Roll dice</button></div>}
           {suggestions.length>0 && ready && <div className="ideas-area">
             <button type="button" className="quiet-button ideas-toggle" onClick={()=>setShowIdeas(v=>!v)} aria-expanded={showIdeas} aria-controls="suggested-actions"><Lightbulb size={16}/> {showIdeas?'Hide suggested actions':'Show suggested actions'}</button>

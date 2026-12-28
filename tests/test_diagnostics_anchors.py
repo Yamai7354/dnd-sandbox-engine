@@ -31,6 +31,33 @@ def test_trace_store_records_truncation_failures_and_analytics(tmp_path):
     assert len(snap["stage_timings"]) == 2
 
 
+def test_world_intelligence_metrics_persist_and_aggregate(tmp_path):
+    path = tmp_path / "intelligence.db"
+    store = DiagnosticTraceStore(db_path=path)
+    store.record_quick(kind="wait", label="World tick", anchor="world_tick", detail={
+        "delta_minutes": 30, "actors_processed": 2, "events_resolved": ["one"],
+        "factions_progressed": ["a", "b"], "clocks_resolved": [], "quests_expired": [],
+    })
+    store.record_quick(kind="wait", label="Governance", anchor="governance_dispatch", detail={
+        "selected": 2, "enqueued": 3, "actor_proposals_committed": 1,
+        "cognition_metrics": {"pressure_samples": [
+            {"pressure": 0.2, "tier": "dormant", "new_evidence": False},
+            {"pressure": 0.8, "tier": "prominent", "new_evidence": True},
+        ], "reasoning_counts": {"deterministic": 1, "model": 0}},
+    })
+    result = DiagnosticTraceStore(db_path=path).analytics_snapshot()["world_intelligence"]
+    assert result["world_ticks"]["minutes"] == 30
+    assert result["world_ticks"]["events_resolved"] == 1
+    assert result["world_ticks"]["factions_progressed"] == 2
+    assert result["cognition"]["pressure_avg"] == 0.5
+    assert result["cognition"]["tiers"] == {"dormant": 1, "prominent": 1}
+    assert result["cognition"]["deterministic_decisions"] == 1
+    assert result["cognition"]["model_decisions"] == 0
+    assert result["cognition"]["new_evidence_samples"] == 1
+    assert len(result["actor_history"]["unknown"]) == 2
+    assert DiagnosticTraceStore(db_path=path).analytics_snapshot(campaign_id="different")["world_intelligence"]["actor_history"] == {}
+
+
 def test_diagnostics_analytics_endpoint_and_invite_guard(isolated_client, monkeypatch, tmp_path):
     monkeypatch.setenv("DND_DIAGNOSTICS_DB", str(tmp_path / "api_diag.db"))
     trace_store.clear()
@@ -47,6 +74,11 @@ def test_diagnostics_analytics_endpoint_and_invite_guard(isolated_client, monkey
     body = diag.json()
     assert body["analytics"]["total_traces"] >= 1
     assert body["traces"][0]["anchors"][0]["anchor"] == "governance_dispatch"
+    assert body["analytics"]["world_intelligence"]["world_ticks"]["minutes"] == 15
+    assert body["analytics"]["world_intelligence"]["cognition"]["dispatches"] >= 1
+    duplicate = client.post("/api/v2/world/wait", json={"minutes": 15, "action_id": "wait-diag-1"})
+    assert duplicate.status_code == 200
+    assert client.get("/api/v2/diagnostics/analytics").json()["analytics"]["world_intelligence"]["world_ticks"]["minutes"] == 15
     assert "governance" in body
 
     # Remote/tunneled requests still require DND_INVITE_TOKEN; direct localhost is allowed
@@ -98,6 +130,9 @@ def test_diagnostics_persists_across_restarts_with_time_series(tmp_path):
     assert len(snap["time_series"]) == 1
     assert snap["time_series"][0]["gov_committed"] == 3
     assert snap["time_series"][0]["truncated"] == 1
+    assert snap["model_breakdown"][0]["model"] == "test-model"
+    assert snap["model_breakdown"][0]["p95_ms"] == 500
+    assert snap["model_breakdown"][0]["truncated"] == 1
 
 
 def test_diagnostics_system_endpoint_returns_dbs_agents_runtime_routes(isolated_client, monkeypatch, tmp_path):
@@ -113,6 +148,8 @@ def test_diagnostics_system_endpoint_returns_dbs_agents_runtime_routes(isolated_
     assert "agents" in body and "switches" in body["agents"]
     assert "api_routes" in body and len(body["api_routes"]) >= 10
     assert "services" in body
+    assert body["world_observer"]["layout"] == "topology_only"
+    assert {"locations", "routes", "resolved_events", "pending_events", "quests", "factions", "clocks", "actors"} <= body["world_observer"].keys()
 
     assert client.get("/api/v2/kg/stats").status_code == 200
     monkeypatch.setenv("DND_INVITE_TOKEN", "sys-secret")

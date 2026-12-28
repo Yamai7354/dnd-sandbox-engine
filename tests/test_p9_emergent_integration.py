@@ -43,6 +43,10 @@ def test_dnd057_creative_jurisdiction_lifecycle_and_supersession(db):
     guard.materialize(db, "c", "w", entity_id="hist_1", new_facts={"ruler": "King A"}, target_tier="historical")
     bad3, _, _ = guard.materialize(db, "c", "w", entity_id="hist_1", new_facts={"ruler": "King B"})
     assert not bad3
+    from core.living_world import WorldEvent, load_living_world, save_living_world
+    sim = load_living_world(db, "c", "w")
+    sim.resolved_events.append(WorldEvent(event_id="WEV-CORR-1", title="Archival correction", status="resolved", branch_generation=0, canon_effect={"action":"supersede", "entity_id":"hist_1", "facts":{"ruler":"King B"}}))
+    save_living_world(db, "c", "w", sim)
     ok4, _, rec4 = guard.supersede_historical(
         db, "c", "w", entity_id="hist_1", field_name="ruler", new_value="King B", reason="archival correction", provenance_event_id="WEV-CORR-1"
     )

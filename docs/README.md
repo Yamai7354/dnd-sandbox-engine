@@ -1,11 +1,13 @@
 # Documentation Index
 
-Source baseline: commit `c5170c1`, reviewed 2026-12-26. The documentation
-describes the checked-in implementation, not live inference availability or
-a verified end-to-end demonstration.
+Current integration reviewed 2026-12-28. Historical guides and phase reports retain their original baselines; the current architecture, action and living-world guides supersede older runtime diagrams. Offline evidence is not a live inference demonstration.
 
 | Guide | Contents |
 | --- | --- |
+| [Unified player action resolution](player-action-resolution.md) | Chat and structured mechanics, route validation, receipts, diagrams |
+| [Living world runtime](living-world-runtime.md) | Time, authority, population-to-individual lifecycle, diagrams |
+| [Fantasy roadmap](noesis-fantasy-roadmap.md) | P11-P16 and release work |
+| [Deferred MSR design](msr/README.md) | Separate proposed runtime; not implemented |
 | [Architecture](architecture.md) | System, turn sequence, state ownership, runtime services |
 | [Repository map](repository-map.md) | Source modules, frontend, every mounted API group, tests |
 | [Knowledge graph](kg-contracts.md) | Contracts, catalog, projection and viewer |

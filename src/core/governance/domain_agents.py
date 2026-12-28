@@ -22,6 +22,10 @@ from ..living_world import (
     WorldEvent,
     WorldSimulationState,
     transition_quest,
+    apply_faction_step,
+    faction_already_acted,
+    governed_epoch_allowed,
+    validate_and_apply_npc_proposal,
 )
 from ..memory.contracts import campaign_namespace, world_namespace
 from ..session_store import scoped_get, scoped_set
@@ -31,7 +35,6 @@ from .contracts import AgentRole, CommandKind, HostContext, Proposal
 _STORY_THREADS_KEY = "governance_story_threads"
 _SCARCE_CLAIMS_KEY = "governance_scarce_claims"
 _REWARDED_QUESTS_KEY = "governance_rewarded_quests"
-_POPULATION_KEY = "governance_populations"
 _DEV_PROPOSALS_KEY = "governance_dev_proposals"
 _LIFECYCLE_KEY = "governance_entity_lifecycle"
 
@@ -259,6 +262,8 @@ def handle_reward_quest(db, host_ctx: HostContext, proposal: Proposal, sim: Worl
 # ── Faction Agent Handlers (DND-046, DND-049) ────────────────────────────────
 
 def handle_propose_operation(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    if not governed_epoch_allowed(sim, "faction"):
+        return False, "baseline_owns_faction_epoch", [], []
     p = proposal.payload
     fac_id = proposal.target_id
     fac = next((f for f in sim.faction_states if f.faction_id == fac_id), None)
@@ -267,8 +272,12 @@ def handle_propose_operation(db, host_ctx: HostContext, proposal: Proposal, sim:
     cost = int(p.get("resource_cost", 1))
     if cost < 0:
         return False, "negative_resource_cost", [], []
+    if int(p.get("required_progress", 2)) <= 0:
+        return False, "invalid_required_progress", [], []
     if fac.resources < cost:
         return False, f"insufficient_resources:have={fac.resources},need={cost}", [], []
+    if faction_already_acted(fac, sim.world_time):
+        return False, "faction_already_acted_this_time", [], []
 
     scarce_item = str(p.get("scarce_item_id") or "").strip()
     if scarce_item:
@@ -318,6 +327,8 @@ def handle_propose_operation(db, host_ctx: HostContext, proposal: Proposal, sim:
 
 
 def handle_advance_operation(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    if not governed_epoch_allowed(sim, "faction"):
+        return False, "baseline_owns_faction_epoch", [], []
     p = proposal.payload
     fac = next((f for f in sim.faction_states if f.faction_id == proposal.target_id), None)
     if fac is None:
@@ -326,23 +337,19 @@ def handle_advance_operation(db, host_ctx: HostContext, proposal: Proposal, sim:
     op = next((o for o in fac.operations if o.op_id == op_id), None)
     if op is None or op.status != "active":
         return False, f"operation_not_active:{op_id}", [], []
-    step = int(p.get("progress_delta", 1))
-    op.progress += max(1, step)
-    op.last_tick_time = sim.world_time
-    if op.progress >= op.required_progress:
-        op.status = "completed"
-    ev = WorldEvent(
-        due_time=sim.world_time,
-        kind="faction_action",
-        title=f"{fac.name} advanced {op.label} ({op.progress}/{op.required_progress})",
-        affected_entities=[fac.faction_id, op.op_id],
-        source=f"agent:{host_ctx.agent_id}",
-        discoverable=op.status == "completed",
-    )
-    return True, f"operation_{op.status}", [ev], []
+    if int(p.get("progress_delta", 1)) != 1:
+        return False, "operation_step_must_be_one", [], []
+    outcome, ev = apply_faction_step(fac, op, sim)
+    if outcome in ("already_acted_or_inactive", "invalid_operation"):
+        return False, outcome, [], []
+    if ev is not None:
+        ev.source = f"agent:{host_ctx.agent_id}"
+    return True, f"operation_{outcome}", [ev] if ev else [], []
 
 
 def handle_update_operation_status(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    if not governed_epoch_allowed(sim, "faction"):
+        return False, "baseline_owns_faction_epoch", [], []
     p = proposal.payload
     fac = next((f for f in sim.faction_states if f.faction_id == proposal.target_id), None)
     if fac is None:
@@ -354,7 +361,14 @@ def handle_update_operation_status(db, host_ctx: HostContext, proposal: Proposal
     op = next((o for o in fac.operations if o.op_id == op_id), None)
     if op is None:
         return False, f"operation_not_found:{op_id}", [], []
+    if faction_already_acted(fac, sim.world_time):
+        return False, "faction_already_acted_this_time", [], []
+    if new_status == "completed" and op.progress < op.required_progress:
+        return False, "operation_progress_incomplete", [], []
+    if op.status in ("completed", "disrupted"):
+        return False, "operation_terminal", [], []
     op.status = new_status  # type: ignore[assignment]
+    op.last_tick_time = sim.world_time
     ev = WorldEvent(
         due_time=sim.world_time,
         kind="faction_action",
@@ -444,71 +458,83 @@ def handle_propose_character_development(db, host_ctx: HostContext, proposal: Pr
 
 # ── Creature Agent Handlers (DND-051) ────────────────────────────────────────
 
+def _canonical_creature_population(sim, payload, *, allow_seed=False):
+    """Resolve a compiled species/habitat, or seed an isolated uncompiled region once."""
+    from ..ecology import SpeciesEcology, PopulationState, population_key
+    region = str(payload.get("region") or payload.get("location") or "")
+    species_id = str(payload.get("template_id") or payload.get("species_id") or "")
+    ecology = sim.ecology
+    names = ecology.get("location_names",{})
+    habitat = next((k for k,v in names.items() if v == region),region)
+    candidates = [(k,r) for k,r in ecology.get("populations",{}).items()
+                  if r["population"]["location_id"] == habitat and (not species_id or r["population"]["species_id"] == species_id)]
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates or not allow_seed or (ecology and not ecology.get("standalone_seeded")) or not region:
+        return None, None
+    # Backward-compatible standalone scenario with a canonical region capacity, not a second DB counter.
+    sid = species_id or f"standalone:{region}"
+    capacity = max(1,min(100,int(payload.get("region_capacity",3))))
+    spec = SpeciesEcology(species_id=sid,name=str(payload.get("name") or sid),habitat_location_ids=[habitat],
+                          cognition_kind=payload.get("cognition_kind","animal"),max_population=capacity)
+    ecology.setdefault("species",{})[sid] = spec.model_dump()
+    ecology.setdefault("location_names",{})[habitat] = region
+    ecology.setdefault("last_interval",sim.world_time//60)
+    ecology["standalone_seeded"] = True
+    key = population_key(sid,habitat)
+    record = {"population":PopulationState(species_id=sid,location_id=habitat,current_count=0).model_dump(),"next_individual":0}
+    ecology.setdefault("populations",{})[key] = record
+    return key,record
+
+
 def handle_bootstrap_creature(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
+    from ..ecology import PopulationState, SpeciesEcology, attempt_population_spawn, materialize_member, reconcile_population
     p = proposal.payload
-    region = str(p.get("region") or p.get("location") or "")
-    capacity = int(p.get("region_capacity", 3))
-    pops = dict(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, {}) or {})
-    current = int(pops.get(region, 0))
-    if current >= capacity:
-        return False, f"ecology_capacity_exceeded:{region}:{current}>={capacity}", [], []
-    creature_id = str(p.get("npc_id") or proposal.target_id)
+    creature_id = str(proposal.target_id)
     if any(a.npc_id == creature_id for a in sim.npc_actors):
         return False, f"duplicate_creature_id:{creature_id}", [], []
-    creature = NPCActor(
-        npc_id=creature_id,
-        name=str(p.get("name") or creature_id),
-        role=f"creature:{p.get('cognition_kind', 'animal')}",
-        location=region,
-        goals=list(p.get("needs") or ["survive"]),
-        resources=max(0, int(p.get("resources", 1))),
-    )
-    sim.npc_actors.append(creature)
-    pops[region] = current + 1
-    scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, pops, commit=False)
-    ev = WorldEvent(
-        due_time=sim.world_time,
-        kind="npc_action",
-        title=f"Creature entered {region}: {creature.name}",
-        location=region,
-        affected_entities=[creature.npc_id],
-        source=f"agent:{host_ctx.agent_id}",
-        discoverable=True,
-    )
-    return True, "creature_bootstrapped", [ev], [
-        {
-            "event_id": ev.event_id,
-            "event_kind": "bootstrap_creature",
-            "target_namespace": world_namespace(host_ctx.world_id),
-            "subject_key": creature.npc_id,
-            "predicate": "instance_of",
-            "object_key": str(p.get("template_id") or "catalog:unknown"),
-            "payload": {"region": region, "cognition_kind": p.get("cognition_kind", "animal")},
-        }
-    ]
+    key, record = _canonical_creature_population(sim,p,allow_seed=True)
+    if record is None:
+        return False,"unknown_or_ambiguous_species_habitat",[],[]
+    reconcile_population(sim,record)
+    pop = PopulationState.model_validate(record["population"])
+    spec = SpeciesEcology.model_validate(sim.ecology["species"][pop.species_id])
+    if len(pop.active_actor_ids) >= pop.current_count:
+        if not sim.ecology.get("standalone_seeded"):
+            return False,"no_unmaterialized_population_member",[],[]
+        ok, reason = attempt_population_spawn(spec,pop)
+        if not ok:
+            return False,f"ecology_capacity_exceeded:{reason}",[],[]
+        record["population"] = pop.model_dump()
+    actor = materialize_member(sim,key,actor_id=creature_id,name=str(p.get("name") or spec.name))
+    if actor is None:
+        return False,"population_materialization_failed",[],[]
+    ev = WorldEvent(due_time=sim.world_time,kind="npc_action",title=f"Creature entered {actor.location}: {actor.name}",
+                    location=actor.location,affected_entities=[actor.npc_id],source=f"agent:{host_ctx.agent_id}",discoverable=True)
+    return True,"creature_bootstrapped",[ev],[{"event_id":ev.event_id,"event_kind":"bootstrap_creature",
+        "target_namespace":world_namespace(host_ctx.world_id),"subject_key":actor.npc_id,"predicate":"instance_of",
+        "object_key":spec.species_id,"payload":{"region":actor.location,"cognition_kind":spec.cognition_kind}}]
 
 
 def handle_update_population(db, host_ctx: HostContext, proposal: Proposal, sim: WorldSimulationState):
-    p = proposal.payload
-    region = str(p.get("region") or proposal.target_id)
-    delta = int(p.get("delta", 0))
-    capacity = int(p.get("region_capacity", 10))
-    pops = dict(scoped_get(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, {}) or {})
-    new_val = int(pops.get(region, 0)) + delta
-    if new_val < 0 or new_val > capacity:
-        return False, f"invalid_population_bounds:{new_val}:max={capacity}", [], []
-    pops[region] = new_val
-    scoped_set(db, host_ctx.campaign_id, host_ctx.world_id, _POPULATION_KEY, pops, commit=False)
-    ev = WorldEvent(
-        due_time=sim.world_time,
-        kind="npc_action",
-        title=f"Population shift in {region}: {new_val}",
-        location=region,
-        affected_entities=[region],
-        source=f"agent:{host_ctx.agent_id}",
-        discoverable=False,
-    )
-    return True, "population_updated", [ev], []
+    from ..ecology import PopulationState, SpeciesEcology, reconcile_population
+    p = dict(proposal.payload)
+    p.setdefault("region",proposal.target_id)
+    key,record = _canonical_creature_population(sim,p)
+    if record is None:
+        return False,"unknown_or_ambiguous_species_habitat",[],[]
+    pop = PopulationState.model_validate(record["population"])
+    spec = SpeciesEcology.model_validate(sim.ecology["species"][pop.species_id])
+    delta = int(p.get("delta",0))
+    count = pop.current_count + delta
+    if count < spec.min_population or count > spec.max_population or (delta > 0 and pop.food_level <= 0):
+        return False,"invalid_population_bounds_or_scarcity",[],[]
+    pop.current_count = count
+    record["population"] = pop.model_dump()
+    reconcile_population(sim,record)
+    ev = WorldEvent(due_time=sim.world_time,kind="npc_action",title=f"Population shift: {spec.name} ({count})",
+                    affected_entities=[key],source=f"agent:{host_ctx.agent_id}",discoverable=False)
+    return True,"population_updated",[ev],[]
 
 
 # ── Story Agent Handlers (DND-052) ───────────────────────────────────────────
@@ -563,8 +589,20 @@ def handle_propose_actor_action(db, host_ctx: HostContext, proposal: Proposal, s
 
     action = str(proposal.payload.get("action") or "hold")
     reason = str(proposal.payload.get("reason") or "")
-    actor.next_action = action
-    actor.last_acted_time = sim.world_time
+    if not governed_epoch_allowed(sim, "actor"):
+        return False, "baseline_owns_actor_epoch", [], []
+    epoch = sim.autonomous_epoch
+    if epoch.get("world_time") == sim.world_time and sum(a.last_acted_time == sim.world_time for a in sim.npc_actors) >= epoch.get("max_actors_per_tick", 8):
+        return False, "actor_epoch_budget_exhausted", [], []
+    if actor.last_acted_time >= sim.world_time:
+        return False, "actor_already_acted_this_time", [], []
+    # Both owners apply the same mechanics. Arbitrary model labels cannot mint effects.
+    allowed = ("hold", "gather_resources", "scheme", "investigate", "patrol", "pursue_goal", "seek_safety", "investigate_claim")
+    if actor.species_id:
+        allowed += ("forage", "defend", "flee", "attack")
+    if action not in allowed:
+        return False, "unknown_actor_action", [], []
+    mechanical_event = validate_and_apply_npc_proposal(actor, {"action": action, "goal": actor.goals[0] if actor.goals else ""}, sim)
 
     # Record activity & optional bounded adaptation inside the same local transaction
     activities = load_activities(db, host_ctx.campaign_id, host_ctx.world_id)
@@ -593,7 +631,7 @@ def handle_propose_actor_action(db, host_ctx: HostContext, proposal: Proposal, s
             )
             save_cognition_profiles(db, host_ctx.campaign_id, host_ctx.world_id, profiles, commit=False)
 
-    ev = WorldEvent(
+    ev = mechanical_event or WorldEvent(
         due_time=sim.world_time,
         kind="npc_action",
         title=f"{actor.name} acted ({action})",
@@ -603,6 +641,8 @@ def handle_propose_actor_action(db, host_ctx: HostContext, proposal: Proposal, s
         source=f"agent:{host_ctx.agent_id}",
         discoverable=False,  # Internal actor intentions stay private
     )
+    ev.source = f"agent:{host_ctx.agent_id}"
+    ev.discoverable = False
     outbox = [
         {
             "event_id": ev.event_id,

@@ -31,6 +31,18 @@ class GovernanceSwitches(BaseModel):
         }
     )
 
+    # Explicit mutually exclusive autonomous decision owners; baseline is the control.
+    actor_authority: Literal["governed", "baseline"] = "governed"
+    faction_authority: Literal["governed", "baseline"] = "governed"
+
+    def autonomous_owner(self, role: Literal["actor", "faction"]) -> str:
+        configured = self.actor_authority if role == "actor" else self.faction_authority
+        if configured == "baseline" or not self.can_mutate(role):
+            return "baseline"
+        if role == "faction" and not self.use_domain_coordination:
+            return "baseline"
+        return "governed"
+
     # Top-down ablation switches (DND-061)
     use_domain_coordination: bool = True
     use_subjective_knowledge: bool = True

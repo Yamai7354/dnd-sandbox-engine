@@ -1,166 +1,118 @@
 # System Architecture (v2)
 
-As implemented at `c5170c1`. Solid edges below are wired paths; dashed
-edges are optional or configuration-dependent. One app process hosts one
-active runtime state and one configured campaign/world scope.
+Current runtime architecture, reviewed 2026-12-28 after P11-P16 integration
+remediation. Solid edges show wired control or data paths; dashed edges show
+optional or observational paths. This is a turn-driven environment, not a
+wall-clock simulation.
 
 ## System map
 
 ```mermaid
 flowchart TB
-    P["Player"]
-    UI["React / Vite<br/>Play, Rules, Dice"]
-    API["FastAPI :8001<br/>app.py + v2_routes.py"]
-    TURN["DMPipelineV2<br/>decision, recall, narration"]
-    CTX["MAR ContextPipeline<br/>five ordered fragments"]
-    GEN["World generator /<br/>character creator"]
-    DIRECTOR["Story Director<br/>plans, clocks, factions"]
-    RULES["RuleSet / roll_check<br/>HP and mechanics"]
-    HUB["CampaignMemoryHub<br/>scoped KGK access"]
-    DB[("dnd_state.db<br/>runtime SQLite")]
-    KG[("kgk.db<br/>durable graph")]
-    NX["graph.json<br/>NetworkX projection"]
-    VIEW["PyVis debug viewer"]
-    DEC["Decision :8090"]
-    EMB["Embedding :8801"]
-    RRK["Reranker :8804"]
-    QDR[("Qdrant :6335<br/>dnd_kgk_768")]
-    VOICE["Story / voice model"]
-    HELP["Helper / logic model"]
-    SPEECH["ElevenLabs STT / TTS"]
-    P --> UI -->|"HTTP + SSE"| API
-    API --> TURN & GEN & DIRECTOR & RULES
-    API --> DB & HUB & VIEW
-    TURN --> CTX & DEC & EMB & RRK
-    CTX --> VOICE
-    TURN --> HELP
-    GEN --> HELP
-    DIRECTOR --> HELP
-    HUB --> KG --> NX --> VIEW
-    HUB -.-> QDR
-    API -.-> SPEECH
+    P["Player"] --> UI["React Play / Nearby / Map / Creator"]
+    UI --> API["FastAPI v2 :8001"]
+    API --> AR["Explicit action resolution"]
+    API --> GEN["Guided/freeform world creator and starter launch"]
+    GEN --> COMP["Blueprint compiler + scoped initialization"]
+    AR --> MEC["Shared scene and travel executors"]
+    AR --> TURN["DM pipeline: checks, recall, narration"]
+    API --> MEC
+    TURN --> CTX["MAR context pipeline + scoped recall"]
+    CTX --> MODELS["Decision / story / helper / embedding / reranker"]
+    MEC --> TICK["Shared gameplay-time tick"]
+    TURN --> TICK
+    TICK --> ECO["Ecology and local creature lifecycle"]
+    TICK --> AUTH["Actor/faction authority selection"]
+    TICK --> DB[("dnd_state.db: scoped canonical state")]
+    COMP --> DB
+    DB --> GOV["Governance: cognition, scheduler, domain proposals"]
+    GOV --> GW["Typed transaction gateway"]
+    GW --> DB
+    GW --> O["Durable KG outbox"]
+    O --> KG[("KGK: world and campaign graph")]
+    TURN -.-> MEM["Postcommit narrative memory projection"]
+    MEM --> KG
+    MEM -.-> Q[("Optional Qdrant")]
+    KG --> CTX
+    API -.-> OBS["Architecture traces / diagnostics.db"]
+    GOV -.-> OBS
+    OBS --> DIAG["Hidden Architecture / Ecology inspectors"]
+    API -.-> SPEECH["Optional ElevenLabs speech"]
 ```
 
-## Turn sequence
+See [player action resolution](player-action-resolution.md) for action and
+travel sequences, [agent governance](agent-governance.md) for proposal
+authority and [living world](living-world-runtime.md) for time, ecology and
+individuals. [World Genesis](world-genesis.md) describes design and compiler
+contracts; its target diagrams are not evidence of every proposed feature.
+
+## Narrative turn sequence
 
 ```mermaid
 sequenceDiagram
     participant U as Play UI
     participant A as v2 turn route
-    participant D as Local Decision
+    participant D as Decision
+    participant M as Scoped recall / MAR
     participant S as Runtime SQLite
-    participant M as KGK / recall
-    participant R as MAR / ModelRouter
-    U->>A: POST /dm/turn/stream
-    A->>D: 8 parallel gates
-    A->>S: Load rules and vitals
+    participant G as Governance
+    U->>A: POST /dm/turn/stream (turn_id, expected_revision)
+    A->>S: Validate scope and replay / revision
+    A->>A: Resolve explicit local mechanical actions first
+    A->>D: Assess narrative intent (if unmatched)
     alt Manual check required
-        A-->>U: roll_required SSE; stop
-        U->>A: POST /roll
-        A-->>U: RollOutcome
-        U->>A: Resubmit action + roll_result
+        A->>S: Persist server-owned PendingCheck
+        A-->>U: roll_required SSE
+        U->>A: POST /checks/id/resolve
+        U->>A: Resume with check_id
     end
-    A->>A: Resolve roll and damage if applicable
-    A->>S: Persist damage / mechanic events
-    A->>M: Semantic + recent + local world recall
-    A->>A: Merge pinned lore and reranked candidates
-    A->>R: Assemble context + narration prompt
-    A-->>U: meta (roll, HP, death)
-    loop Streaming narration
-        R-->>A: token
-        A-->>U: token
-    end
-    A->>S: Save user and assistant messages
-    A->>D: Clock, location, reaction, stalling
-    A->>S: Save changed clocks, location, standing
-    opt Director replan triggered
-        A->>M: Recall previous promoted episodes
-        A->>R: Compact / update plot notes
-        A->>S: Save DirectorNotes
-    end
-    A->>M: Admission proposal; persist/index if selected
-    A->>R: Suggest up to four actions
-    A-->>U: done (state, suggestions, memory status)
+    A->>M: Recall, rerank and assemble private bounded context
+    M-->>A: Narration tokens
+    A-->>U: Provisional tokens
+    A->>A: Stage damage, story clocks, elapsed tick (non-OOC)
+    A->>S: Atomic turn record, world state and revision
+    A->>M: Episode admission and projection after commit
+    A->>G: Committed-event dispatch
+    A-->>U: done (final revision and projection status)
 ```
 
-The route's eight initial gates are **intent, needs_roll, difficulty,
-scene_mood, rules_fit, story_shifted, advantage, reply_mode**. Additional
-local decisions select NPC voice, earned interruptions, failed-check damage,
-clock ticks, location, faction reaction, stalling and ambiguous memory
-admission. These are classifications, not independent autonomous agents.
+The initial eight gates are intent, needs_roll, difficulty, scene_mood,
+rules_fit, story_shifted, advantage and reply_mode. For visible mechanical
+actions, explicit affordance resolution bypasses these narrative gates;
+the executor owns dice and consequences. A pending check is tied to scope,
+revision, ruleset and turn. Client-supplied roll_result without a check_id is
+rejected. In a local scene, narration cannot set authoritative location.
 
-Risk uses the active RuleSet. Diceless suppresses rolls; otherwise a manual
-request or `rules_fit && needs_roll` enters the roll path. The client can
-pause for a check or enable auto-roll. The resumed request currently accepts
-a client-supplied `RollOutcome`, not a verified server-issued roll ID.
+## State ownership
 
-Recall embeds the action, searches Qdrant when available, merges non-pinned
-lore, supplied snippets, recent KG episodes and tactical catalog hints, then
-reranks to six; pinned lore is retained separately. A second locality-first
-read adds connected locations, NPCs, relevant factions and quests to private
-Director context. The MAR context order is:
-
-| Priority | Provider |
+| Store | Responsibility |
 | --- | --- |
-| 10 | campaign_state |
-| 15 | director_notes |
-| 20 | recalled_memory |
-| 30 | recent_history (last 10 messages) |
-| 40 | player_turn |
+| Runtime SQLite | Scoped character, inventory, sessions, revisions, world blueprint, ecology, local actors, quests, clocks, discovery, receipts, governance profiles/outbox and chat |
+| KGK SQLite | World/campaign knowledge contracts and durable projected episodes/events |
+| graph.json | Derived debug projection, not gameplay authority |
+| Optional Qdrant | Semantic memory search with scoped namespaces |
+| catalog.db | Reusable reference content; not runtime world state |
+| diagnostics.db | Passive trace and analytics evidence, not gameplay state |
+| Browser localStorage | UI preferences, not authoritative simulation |
 
-Default streamed narration cap: `DND_STORY_MAX_TOKENS=260`. After narration,
-the Director may replan on quiet, stalling, shifted, travel/combat or periodic
-turns. Its returned clock suggestions are currently ignored by the route;
-actual automatic ticking comes from local Decision. See [Director](story-director.md).
-
-## State ownership and persistence
-
-```mermaid
-flowchart LR
-    API["Turn / world / save routes"]
-    SQL[("Runtime DB<br/>campaign_state + chat_history")]
-    KG[("KGK DB<br/>world + campaign + catalog")]
-    Q[("Qdrant<br/>semantic index")]
-    G["graph.json<br/>derived projection"]
-    U["Player UI<br/>session + SSE"]
-    V["Debug graph viewer"]
-    API -->|"keys, chat, vitals, clocks, notes"| SQL
-    API -->|"seed world / admitted episodes"| KG
-    API -->|"channel vectors"| Q
-    KG --> G --> V
-    SQL --> API --> U
-    Q -->|"matching snippets"| API
-    KG -->|"local entities / recent episodes"| API
-```
-
-| Store | Current location and responsibility |
-| --- | --- |
-| Runtime SQLAlchemy SQLite | `E:/ai/dnd/dnd_state.db` hardcoded in `database.init_db()`; active character, location, rules, notes, clocks, lore, inventory, save metadata and chat |
-| KGK SQLite (WAL) | `DND_DATA_DIR/campaigns/<campaign>/kgk.db`; world contracts and durable episodes |
-| NetworkX | Same campaign directory, `graph.json`; derived projection for debugging, not authoritative gameplay state |
-| Qdrant | Optional shared service; namespace-filtered indexed snippets in `dnd_kgk_768` by default |
-| Browser localStorage | Genre, onboarding, player ID, auto-roll preference; not authoritative campaign state |
-
-`runtime_db_path` is declared by the hub but not wired to runtime SQLAlchemy.
-`DND_DATA_DIR` defaults to relative `data`; because start.bat launches from
-`src`, use an absolute configured path to avoid split data roots. Named saves
-and undo do not snapshot KGK/Qdrant; see [readiness](sandbox-readiness.md).
+Named snapshots/undo preserve scoped gameplay state and cognition according to
+the session-store contract. Derived projections and postcommit completion do
+not form one atomic cross-database transaction. Do not consider diagnostics
+coverage proof of applied mechanics.
 
 ## Runtime services
 
-| Service | Default / configuration |
+| Service | Default/configuration |
 | --- | --- |
-| Game app | :8001 (configured by DND_APP_PORT) |
+| Game app | :8001 (DND_APP_PORT) |
 | Decision | :8090, DECISION_URL / DECISION_MODEL |
-| Embeddings | :8801/v1, EMBED_URL / EMBED_MODEL; default index 768 dimensions |
+| Embeddings | :8801/v1, EMBED_URL / EMBED_MODEL |
 | Reranker | :8804/v1, RERANK_URL / RERANK_MODEL |
-| Qdrant | :6335 via start.bat; DND_QDRANT_COLLECTION |
-| ModelRouter | Cloud story/helper via VOICE_URL/MODEL and HELPER_URL/MODEL; legacy local profiles remain |
-| ElevenLabs | Optional; SPEECH_ENABLED defaults false |
-| Sibling MAR / KGK | Editable local dependencies; do not modify sibling repos |
+| Qdrant | :6335, DND_QDRANT_COLLECTION |
+| ModelRouter | Configured story/helper providers (VOICE/HELPER) |
+| ElevenLabs | Optional, SPEECH_ENABLED |
+| MAR / KGK | Existing local dependencies; no changes to sibling repositories |
 
-No live services were probed for this documentation. The app does not require
-Neo4j, MGL or Obsidian in its mounted v2 turn path. The startup script can
-optionally expose the server via Cloudflare; invite checks apply to selected
-routes, not uniform access control. Keep debug graph and private notes away
-from public players until a player-safe view exists.
+No live inference or public-device test is implied by these diagrams.
+See [diagnostics](diagnostics-and-analytics.md) for observed execution and
+[reports](reports/) for phased evidence, remediation and remaining gaps.

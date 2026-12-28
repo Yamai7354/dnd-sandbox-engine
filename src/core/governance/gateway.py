@@ -32,6 +32,8 @@ from .contracts import AgentContract, AgentRole, HostContext, Proposal, build_de
 
 _RECEIPTS_KEY = "governance_receipts"
 _OUTBOX_KEY = "governance_outbox"
+MAX_RECEIPTS = 1000
+MAX_OUTBOX = 500
 
 
 class ProposalReceipt(BaseModel):
@@ -89,6 +91,16 @@ def load_receipts(db, campaign_id: str, world_id: str) -> dict[str, ProposalRece
 
 
 def save_receipts(db, campaign_id: str, world_id: str, receipts: dict[str, ProposalReceipt], *, commit: bool = False) -> None:
+    if len(receipts) > MAX_RECEIPTS:
+        # Retain newest MAX_RECEIPTS deterministically (tie-break by proposal_id)
+        keep_keys = [
+            k
+            for k, _ in sorted(
+                receipts.items(),
+                key=lambda kv: (kv[1].ts, kv[0]),
+            )[-MAX_RECEIPTS:]
+        ]
+        receipts = {k: receipts[k] for k in keep_keys}
     scoped_set(db, campaign_id, world_id, _RECEIPTS_KEY, {k: v.model_dump() for k, v in receipts.items()}, commit=commit)
 
 
@@ -105,7 +117,7 @@ def load_outbox(db, campaign_id: str, world_id: str) -> list[ProjectionOutboxEnt
 
 
 def save_outbox(db, campaign_id: str, world_id: str, entries: list[ProjectionOutboxEntry], *, commit: bool = False) -> None:
-    scoped_set(db, campaign_id, world_id, _OUTBOX_KEY, [e.model_dump() for e in entries[-500:]], commit=commit)
+    scoped_set(db, campaign_id, world_id, _OUTBOX_KEY, [e.model_dump() for e in entries[-MAX_OUTBOX:]], commit=commit)
 
 
 def invalidate_branch_outbox(db, campaign_id: str, world_id: str, new_branch_generation: int, *, commit: bool = True) -> int:

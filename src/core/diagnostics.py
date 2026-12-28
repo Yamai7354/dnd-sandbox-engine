@@ -74,14 +74,14 @@ class DiagnosticTraceStore:
         self._traces: deque[dict[str, Any]] = deque(maxlen=max_traces)
         self._by_id: dict[str, dict[str, Any]] = {}
         self._db_path = db_path
-        self._initialized = False
+        self._initialized = None
 
     def _connect(self) -> sqlite3.Connection:
         path = self._db_path if self._db_path is not None else resolve_diagnostics_db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path), timeout=2.0)
         conn.row_factory = sqlite3.Row
-        if not self._initialized:
+        if self._initialized != path:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
@@ -133,7 +133,7 @@ class DiagnosticTraceStore:
                 "CREATE INDEX IF NOT EXISTS idx_diag_llm_ts ON diagnostic_llm_calls(ts_epoch DESC)"
             )
             conn.commit()
-            self._initialized = True
+            self._initialized = path
         return conn
 
     def _persist_trace(self, trace: dict[str, Any]) -> None:
@@ -437,12 +437,25 @@ class DiagnosticTraceStore:
         )
         return tid
 
-    def list_traces(self, *, limit: int = 60) -> list[dict[str, Any]]:
-        persisted = self.load_persisted_traces(limit=limit)
-        if persisted:
-            return persisted
+    def architecture_traces(self, *, campaign_id: str, world_id: str, limit: int = 40) -> list[dict[str, Any]]:
+        # Filter before slicing so busy worlds cannot hide another world's history.
+        persisted = self.load_persisted_traces(limit=_DB_MAX_TRACES)
         with self._lock:
-            items = list(self._traces)[-max(1, min(limit, _MAX_TRACES)):]
+            memory = [dict(t, anchors=list(t["anchors"]), metadata=dict(t["metadata"])) for t in self._traces]
+        by_id = {t["trace_id"]: t for t in persisted if t["kind"] == "architecture_path"}
+        # Include in-progress traces from this process; persisted rows take precedence otherwise.
+        for t in memory:
+            if t["kind"] == "architecture_path" and (t.get("ended_at") is None or t["trace_id"] not in by_id):
+                by_id[t["trace_id"]] = dict(t, anchors=list(t["anchors"]), metadata=dict(t["metadata"]))
+        rows = [t for t in by_id.values() if t.get("campaign_id") == campaign_id and t.get("world_id") == world_id]
+        return sorted(rows, key=lambda t: t["started_at"], reverse=True)[:max(1, min(limit, 100))]
+
+    def list_traces(self, *, limit: int = 60) -> list[dict[str, Any]]:
+        persisted = self.load_persisted_traces(limit=_DB_MAX_TRACES)
+        if persisted:
+            return [t for t in persisted if t["kind"] != "architecture_path"][:limit]
+        with self._lock:
+            items = [t for t in self._traces if t["kind"] != "architecture_path"][-max(1, min(limit, _MAX_TRACES)):]
         items.reverse()
         return [dict(t, anchors=list(t["anchors"]), metadata=dict(t["metadata"])) for t in items]
 
@@ -469,6 +482,8 @@ class DiagnosticTraceStore:
         *,
         window: str = "7d",
         bucket: str = "hour",
+        campaign_id: str | None = None,
+        world_id: str | None = None,
     ) -> dict[str, Any]:
         """Compute realtime rollups AND bucketed statistics over time from persisted history."""
         since = _window_cutoff(window)
@@ -481,6 +496,7 @@ class DiagnosticTraceStore:
         else:
             traces.reverse()  # chronological order for charts
 
+        traces = [t for t in traces if t["kind"] != "architecture_path"]
         persisted_calls = self.load_persisted_llm_calls(limit=_DB_MAX_LLM_CALLS, since_epoch=since)
         calls = list(reversed(persisted_calls)) if persisted_calls else list(llm_calls or [])
 
@@ -494,6 +510,15 @@ class DiagnosticTraceStore:
             "shadow_logged": 0,
             "projected": 0,
         }
+        cognition = {"dispatches": 0, "enqueued": 0, "selected": 0, "actor_proposals_committed": 0,
+                     "domain_proposals_committed": 0, "subjective_claims_added": 0, "omniscient_exposures": 0,
+                     "deterministic_decisions": 0, "model_decisions": 0, "new_evidence_samples": 0}
+        pressures: list[float] = []
+        tiers: Counter[str] = Counter()
+        actor_history: dict[str, list[dict[str, Any]]] = {}
+        world_ticks = {"ticks": 0, "minutes": 0, "actors_processed": 0, "events_resolved": 0,
+                       "factions_progressed": 0, "clocks_resolved": 0, "quests_expired": 0,
+                       "governed_actor_commits": 0, "governed_faction_progress": 0, "governed_faction_pauses": 0, "governed_faction_launches": 0}
         latency_series: list[dict[str, Any]] = []
         time_buckets: dict[str, dict[str, Any]] = {}
 
@@ -517,6 +542,7 @@ class DiagnosticTraceStore:
             return b
 
         for t in traces:
+            scope_matches = (campaign_id is None or t.get("campaign_id") == campaign_id) and (world_id is None or t.get("world_id") == world_id)
             status_counts[str(t.get("status") or "unknown")] += 1
             b = _ensure_bucket(_bucket_label(float(t.get("started_at") or time.time()), eff_bucket))
             b["traces"] += 1
@@ -554,11 +580,44 @@ class DiagnosticTraceStore:
                     b["gov_committed"] += c_val
                     b["gov_rejected"] += r_val
                     b["gov_projected"] += p_val
+                    if scope_matches:
+                        for decision in det.get("policy_comparisons") or []:
+                            if decision.get("outcome") != "committed":
+                                continue
+                            if decision.get("role") == "actor":
+                                world_ticks["governed_actor_commits"] += 1
+                            elif decision.get("role") == "faction":
+                                key = {"advance":"governed_faction_progress", "pause":"governed_faction_pauses", "launch":"governed_faction_launches"}.get(decision.get("governed"))
+                                if key:
+                                    world_ticks[key] += 1
+                    metrics = det.get("cognition_metrics")
+                    if isinstance(metrics, dict) and scope_matches:
+                        cognition["dispatches"] += 1
+                        for name in ("enqueued", "selected", "actor_proposals_committed", "domain_proposals_committed",
+                                     "subjective_claims_added", "omniscient_exposures"):
+                            cognition[name] += int(det.get(name) or 0)
+                        for path in ("deterministic", "model"):
+                            cognition[f"{path}_decisions"] += int((metrics.get("reasoning_counts") or {}).get(path) or 0)
+                        for sample in metrics.get("pressure_samples") or []:
+                            pressures.append(float(sample["pressure"]))
+                            tiers[str(sample["tier"])] += 1
+                            cognition["new_evidence_samples"] += int(bool(sample.get("new_evidence")))
+                            actor_history.setdefault(str(sample.get("actor_id") or "unknown"), []).append({
+                                **sample, "timestamp": t.get("started_at"), "trace_id": t.get("trace_id"),
+                                "world_time": det.get("world_time"), "branch_generation": det.get("branch_generation"),
+                            })
+                elif a["anchor"] == "world_tick" and scope_matches:
+                    world_ticks["ticks"] += 1
+                    world_ticks["minutes"] += int(det.get("delta_minutes") or 0)
+                    world_ticks["actors_processed"] += int(det.get("actors_processed") or 0)
+                    for name in ("events_resolved", "factions_progressed", "clocks_resolved", "quests_expired"):
+                        world_ticks[name] += len(det.get(name) or [])
 
         truncated_calls = 0
         failed_calls = 0
         total_prompt_tokens = 0
         total_completion_tokens = 0
+        model_groups: dict[tuple[str, str], dict[str, Any]] = {}
         for c in calls:
             fr = c.get("finish_reason") or ("error" if c.get("error") else "unknown")
             finish_counts[str(fr)] += 1
@@ -578,6 +637,24 @@ class DiagnosticTraceStore:
             b["completion_tokens"] += ct
             total_prompt_tokens += pt
             total_completion_tokens += ct
+            key = (str(c.get("task_type") or "unknown"), str(c.get("model") or "unknown"))
+            group = model_groups.setdefault(key, {"task": key[0], "model": key[1], "calls": 0,
+                                                  "errors": 0, "truncated": 0, "prompt_tokens": 0,
+                                                  "completion_tokens": 0, "unknown_usage": 0, "durations": []})
+            group["calls"] += 1
+            group["errors"] += int(not c.get("ok"))
+            group["truncated"] += int(bool(c.get("truncated")))
+            group["prompt_tokens"] += pt
+            group["completion_tokens"] += ct
+            group["unknown_usage"] += int(c.get("prompt_tokens") is None or c.get("completion_tokens") is None)
+            if c.get("duration_ms") is not None:
+                group["durations"].append(float(c["duration_ms"]))
+
+        model_breakdown = []
+        for group in model_groups.values():
+            durations = sorted(group.pop("durations"))
+            model_breakdown.append({**group, "avg_ms": round(sum(durations) / len(durations), 1) if durations else None,
+                                    "p95_ms": round(durations[max(0, (95 * len(durations) + 99) // 100 - 1)], 1) if durations else None})
 
         time_series = []
         for key in sorted(time_buckets.keys()):
@@ -621,7 +698,16 @@ class DiagnosticTraceStore:
             "total_completion_tokens": total_completion_tokens,
             "status_counts": dict(status_counts),
             "finish_reason_counts": dict(finish_counts),
+            "model_breakdown": sorted(model_breakdown, key=lambda g: (-g["calls"], g["task"], g["model"])),
             "governance_totals": gov_totals,
+            "world_intelligence": {
+                "cognition": {**cognition, "pressure_samples": len(pressures),
+                              "pressure_avg": round(sum(pressures) / len(pressures), 3) if pressures else None,
+                              "pressure_min": min(pressures) if pressures else None,
+                              "pressure_max": max(pressures) if pressures else None, "tiers": dict(tiers)},
+                "world_ticks": world_ticks,
+                "actor_history": {key: values[-200:] for key, values in actor_history.items()},
+            },
             "stage_timings": stage_timings,
             "latency_series": latency_series[-40:],
             "time_series": time_series[-90:],

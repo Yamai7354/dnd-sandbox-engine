@@ -149,6 +149,9 @@ class BoundedEventDispatcher:
         world_id: str,
         *,
         branch_generation: int = 0,
+        excluded_roles: frozenset[AgentRole] = frozenset(),
+        max_actor_jobs: int | None = None,
+        unavailable_entities: frozenset[tuple[AgentRole, str]] = frozenset(),
     ) -> tuple[list[ScheduledJob], list[ScheduledJob]]:
         """Select the highest-priority fair batch within turn budgets; defer excess visibly."""
         jobs = load_jobs(db, campaign_id, world_id)
@@ -175,7 +178,22 @@ class BoundedEventDispatcher:
         used_tokens = 0
         used_actions = 0
 
+        selected_entities: set[tuple[AgentRole, str]] = set()
+        actor_jobs = 0
         for job in candidates:
+            identity = (job.role, job.agent_id)
+            autonomous = job.role in (AgentRole.ACTOR, AgentRole.FACTION)
+            if job.role in excluded_roles:
+                job.status = "cancelled"
+                job.reason = "baseline_authority"
+                continue
+            if autonomous and (identity in unavailable_entities or identity in selected_entities
+                               or (job.role == AgentRole.ACTOR and max_actor_jobs is not None and actor_jobs >= max_actor_jobs)):
+                job.status = "deferred"
+                job.age_turns += 1
+                job.reason = "autonomous_slot_deferred"
+                deferred.append(job)
+                continue
             if (
                 used_actions + 1 > self.switches.max_actions_per_turn
                 or used_calls + job.estimated_calls > self.switches.max_calls_per_turn
@@ -199,6 +217,10 @@ class BoundedEventDispatcher:
                 job.status = "completed"
                 job.reason = "selected"
                 selected.append(job)
+            if autonomous:
+                selected_entities.add(identity)
+                if job.role == AgentRole.ACTOR:
+                    actor_jobs += 1
             used_actions += 1
             used_calls += job.estimated_calls
             used_tokens += job.estimated_tokens

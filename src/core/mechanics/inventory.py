@@ -26,6 +26,8 @@ class InventoryItem(BaseModel):
     item_category: str = "utility"  # weapon, armor, utility
     weight: float = 1.0
     rarity: str = "Common"
+    template_id: str | None = None
+    provenance: str = ""
     equipped: bool = False
     slot: Optional[str] = None
     stat_modifiers: Dict[str, int] = Field(default_factory=dict)
