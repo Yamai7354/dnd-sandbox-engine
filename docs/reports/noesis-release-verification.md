@@ -57,6 +57,59 @@ $env:CLOUDFLARE_TUNNEL_ENABLED = "false"
 - **Pre-existing local exclusions preserved:** `start.bat`, `dnd_state.db.bak_before_slot_clear`, and the 15 historical `.pytest_*` directories were not modified or removed.
 - **MSR:** Deferred and out of scope.
 
-## 5. Next Action
+## 5. F2 — Actual Browser Game Journey (`DND-086`, `DND-087`, Creator Coverage)
 
-F1 is finalized and passed (**170/170** isolated tests). Stopped before F2 awaiting owner authorization.
+- **Date:** 2026-12-28
+- **Environment:** Isolated `create_app()` server on `http://127.0.0.1:8012` with `E:\ai\dnd\.pytest_f2_journey` and deterministic offline LLM substitute (`0` external calls). Server stopped and temp directory removed afterward.
+- **Live store integrity (SHA-256 after F2):** All 5 live store files (`dnd_state.db`, `data/catalog.db`, `data/diagnostics.db`, `data/campaigns/default/kgk.db`, `data/campaigns/default/graph.json`) verified **`UNCHANGED`**.
+- **Network & Console Errors:** **`0` failed HTTP requests (`>= 400`)**, **`0` console errors**.
+
+| Journey | Result | Evidence |
+| --- | --- | --- |
+| Main menu & starter gating (1280×800) | `PASS` | `The Open Road` and `The Dying Kingdom` playable; 4 preview starters disabled (`Not yet playable`). |
+| Stoneglass (`The Open Road`) full loop | `PASS` | Entered as Rowan Vale → spoke with Mara Kell (`18:05`) → examined Shipping ledger (`18:10`) → checked Map/Hero/Journal → traveled to Tidewatch Pier (`18:40`) → distracted Brinecrawler (`d20 13 + 2 = 15`, `Broken signal mechanism` revealed) → Menu → My worlds → reload restored exact state (`18:42`, `24/24` HP, scene & artwork). |
+| `The Dying Kingdom` isolation check | `PASS` | Launched as Aldric Vance at `King's Ford` with `Captain Brenna`, `Peddler Orin`, `Blackiron Halberd`, `Ashen Rain Cloak`, `The Contested Seal` — zero bleed from Stoneglass. |
+| Custom World Creator | `PASS` (minor caveats) | Created draft `DRF-86B42946DC`, approved, launched `Watch Hamlet` as `Soren Holt` (HTTP 200 across `/drafts`, `/hero-options`, `/launch`). |
+| Diagnostics (`?diagnostics=1`) | `PASS` (CSS fix applied) | Loaded HTTP 200 with zero token errors; all tabs populated live data. |
+| Mobile viewport (`390×844`) | Fixed after QA | Initial run caught horizontal overflow (`522.3px` `.scene-header` clipping `Reset`/`Send action`). Fixed with responsive wrapping and icon-only labels on narrow viewports in `client/src/reader.css`. |
+
+### Defects Found & Status
+
+- **Blocker:** None.
+- **Major (fixed in this pass):**
+  1. Mobile (`390×844`) horizontal overflow in `client/src/reader.css` — fixed via wrapping `.scene-header`/`.scene-status`, icon-only header buttons on narrow screens, and `max-width: 100vw; overflow-x: hidden`.
+  2. Diagnostics top bar overflow at `1280×800` in `client/src/components/diagnostics.css` — fixed via `height: auto; flex-wrap: wrap` on `.diag-topbar`, `.diag-topbar-left`, `.diag-topbar-right`, and `.diag-tabs`.
+- **Minor (deferred, non-blocking for offline Stoneglass RC):**
+  1. Custom world starts in `"Your adventure awaits"` and offline fixture `generate_text` returns raw JSON string on `Begin adventure`.
+  2. Custom creator displays raw ID `cat:magic_trad:hearth_warding` and lacks an explicit compile-profile selector.
+  3. Prologue `Enter the world` button sits partially below the fold at `1280×800`.
+  4. Diagnostics `Runtime & API` route table prints duplicated `/api/v2/api/v2/...` prefix.
+
+## 6. F2 Post-Fix Verification & Acceptance Checks (1–7)
+
+- **Reproducible isolated backend acceptance command:**
+  ```powershell
+  $isoRoot = 'E:\ai\dnd\.pytest_f2_checks'
+  $env:DND_DATA_DIR = "$isoRoot\data"; $env:DND_CATALOG_DB = "$isoRoot\data\catalog.db"
+  $env:DND_DIAGNOSTICS_DB = "$isoRoot\data\diagnostics.db"
+  $env:DND_DATABASE_URL = "sqlite:///$($isoRoot -replace '\\','/')/f2_checks.db"
+  $env:DND_QDRANT_URL = ""; $env:QDRANT_URL = ""; $env:OPENROUTER_API_KEY = ""
+  $env:ELEVENLABS_API_KEY = ""; $env:CLOUDFLARE_TUNNEL_ENABLED = "false"
+  .\.venv\Scripts\python.exe -m pytest tests/test_stoneglass_opening.py tests/test_starter_navigation.py tests/test_p12_guided_creation.py tests/test_p15_p16_starters_and_release.py tests/test_causal_distribution.py tests/test_postcommit_recovery.py -v --basetemp "$isoRoot\tmp"
+  ```
+- **Result:** **`19 passed, 0 failed, 0 skipped, 1 warning in 142.79s (0:02:22)`** (exit code `0`; upstream `anyio.abc.BlockingPortal` deprecation warning).
+  1. Stoneglass full quest (trade, equip, reward, relationship): `test_complete_stoneglass_opening` — **`PASSED`**.
+  2. Second Stoneglass gameplay path (combat branch, persistent HP, exactly-once XP): `test_combat_branch_has_persistent_hp_and_exactly_once_xp` — **`PASSED`**.
+  3. Starter isolation / Dying Kingdom & save-reload switch-back: `test_starter_launch_resume_isolation` & `test_p16_starter_registry_isolation_and_gates` — **`PASSED`**.
+  4. Constrained custom world, exclusions, invalid-request rejection, hero validation: `test_p12_*` (4/4) — **`PASSED`**.
+  5. Post-CSS-fix browser verification (`http://127.0.0.1:8012`, `0` console errors, `0` HTTP `>=400`):
+     - **Mobile (`390×844`):** **`PASS`** — **`0/20` overflowing buttons** (`banner` `w=390`, `Regenerate` `x=310..342`, `Reset` `x=346..378`, `Send action` `x=323.2..366.2`, bottom nav `x=5..385`). Screenshot: `step_12_shot_1.png`.
+     - **Diagnostics topbar (`1280×800`):** **`PASS`** — wraps into 3 non-overlapping rows (`NOESIS · DIAGNOSTICS` `y=6..27.6`, 9 tabs `y=38.4..62.8`, controls `y=73.6..99.6` with `Exit` at `x=448.98..489.61`, `Refresh` clicked OK). Screenshot: `step_14_shot_1.png`.
+  6. Existing causal distribution & postcommit recovery diagnostics: `test_causal_distribution.py` (4/4) & `test_postcommit_recovery.py` (6/6) — **`PASSED`**.
+- **Frontend production build:** `cd client; npm run build` → **`✓ built in 298ms`** (`1,756` modules, `dist/assets/index-W2p6M_EP.css` `51.31 kB`, `dist/assets/index-D_Yfn0z_.js` `348.86 kB`, exit code `0`).
+- **Live store integrity (SHA-256 after F2):** All 5 live store files **byte-identical**.
+- **Note:** Initial F2 browser run also recorded 4 Minor non-blocking items (custom world offline fixture JSON string, raw catalog ID label in creator, prologue button fold position at `1280×800`, and duplicated `/api/v2/api/v2/` display prefix in diagnostics route table); left deferred per F2 blocker-only scope.
+
+## 7. Next Action
+
+F2 is complete and committed. Stopped before **F3** (release packaging & owner decision) awaiting authorization.

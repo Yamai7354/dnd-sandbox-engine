@@ -29,23 +29,27 @@
 
 /* CRS-style 48px Top Bar */
 .diag-topbar {
-  height: 48px;
+  min-height: 48px;
+  height: auto;
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 0 14px;
+  padding: 6px 14px;
   border-bottom: 1px solid var(--diag-border);
   background: var(--diag-topbar);
-  gap: 12px;
-  overflow-x: auto;
+  gap: 8px 12px;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .diag-topbar-left,
 .diag-topbar-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   min-width: 0;
 }
 
@@ -74,6 +78,7 @@
 /* CRS-style segmented pill tabs */
 .diag-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   background: var(--diag-panel);
   border: 1px solid var(--diag-border);

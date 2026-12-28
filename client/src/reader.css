@@ -122,13 +122,17 @@ button:disabled { cursor:not-allowed; opacity:.46; }
   .game-nav-item {min-height:51px;font-size:10px;padding:5px 0;border-radius:7px;gap:4px;}
   .game-nav-item:nth-child(5) {margin:0;}
   .game-nav-item svg {width:19px;height:19px;}
-  .scene-header {padding:11px 16px; min-height:59px;}
-  .scene-place {font-size:12px;gap:6px;}
-  .scene-status {gap:9px;}
+  .scene-header {padding:10px 12px; min-height:54px; flex-wrap:wrap; gap:8px;}
+  .scene-place {font-size:12px;gap:6px;flex:1 1 auto;}
+  .scene-status {gap:4px;flex-wrap:wrap;justify-content:flex-end;}
+  .scene-status .quiet-button {padding:6px 7px;min-width:32px;}
+  .scene-status .quiet-button span {display:none;}
   .health-indicator {font-size:12px;}
-  .dice-toggle {padding:6px 4px;}
-  .dice-toggle span {font-size:10px;}
-  .reading-column {padding:26px 23px 32px;gap:22px;}
+  .dice-toggle {padding:6px 6px;}
+  .reading-column {padding:20px 16px 28px;gap:18px;max-width:100%;box-sizing:border-box;}
+  .scene-reader {max-width:100vw;overflow-x:hidden;}
+  .action-footer {padding:10px 12px;max-width:100vw;box-sizing:border-box;}
+  .action-composer {max-width:100%;box-sizing:border-box;}
   .story-column {gap:22px}
   .nearby-jump {padding:6px 4px}
   .nearby-jump span {display:none}
