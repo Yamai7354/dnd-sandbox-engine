@@ -2,6 +2,8 @@
 
 **Date:** 2026-12-27 | **Status:** proposed implementation backlog for AGY (DND-063–DND-090). P0–P10 remain recorded as done in the existing backlog based on prior phase reports; live narration and device playtesting are still unverified. MSR is a separately deferred research project and is not a dependency, integration deliverable, or prerequisite.
 
+**2026-12-28 execution proposal:** [NOESIS finish plan and MSR research handoff](noesis-finish-plan.md) defines the proposed remaining gates, feature freeze and stop conditions. The original phase plan below is preserved as historical scope; do not treat it as an instruction to rebuild completed phases or expand beyond the finish plan once approved.
+
 ## Product decision
 
 NOESIS is an original D&D-style fantasy RPG for the player's friend, not a universal environment simulator. Support varied fantasy subgenres, player-authored lore, living worlds, intelligent humanoids and creatures, equipment, trade and exploration. Preserve the existing Stoneglass opening, visual assets, main menu, campaign saves and the optional suggestions button. The game should feel compelling to someone who has no programming knowledge. Do not require every other starter world to be completed to ship the first polished adventure.

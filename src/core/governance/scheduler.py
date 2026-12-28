@@ -60,7 +60,10 @@ def load_jobs(db, campaign_id: str, world_id: str) -> list[ScheduledJob]:
 
 
 def save_jobs(db, campaign_id: str, world_id: str, jobs: list[ScheduledJob], *, commit: bool = True) -> None:
-    scoped_set(db, campaign_id, world_id, _JOBS_KEY, [j.model_dump() for j in jobs[-400:]], commit=commit)
+    # A bounded terminal history must not silently discard queued evidence.
+    live={"pending","deferred","running"}
+    keep={j.job_id for j in [j for j in jobs if j.status not in live][-400:]}
+    scoped_set(db, campaign_id, world_id, _JOBS_KEY, [j.model_dump() for j in jobs if j.status in live or j.job_id in keep], commit=commit)
 
 
 def invalidate_branch_jobs(db, campaign_id: str, world_id: str, new_branch_generation: int, *, commit: bool = True) -> int:
@@ -92,6 +95,7 @@ class BoundedEventDispatcher:
         branch_generation: int = 0,
         causal_depth: int = 0,
         world_time: int = 0,
+        commit: bool = True,
     ) -> list[ScheduledJob]:
         """Enqueue jobs ONLY for committed (resolved) events; dedupe strictly."""
         if event.status != "resolved":
@@ -139,7 +143,7 @@ class BoundedEventDispatcher:
             existing_keys.add(dkey)
             created.append(job)
 
-        save_jobs(db, campaign_id, world_id, jobs, commit=True)
+        save_jobs(db, campaign_id, world_id, jobs, commit=commit)
         return created
 
     def select_batch(
@@ -152,6 +156,8 @@ class BoundedEventDispatcher:
         excluded_roles: frozenset[AgentRole] = frozenset(),
         max_actor_jobs: int | None = None,
         unavailable_entities: frozenset[tuple[AgentRole, str]] = frozenset(),
+        commit: bool = True,
+        mark_running: bool = False,
     ) -> tuple[list[ScheduledJob], list[ScheduledJob]]:
         """Select the highest-priority fair batch within turn budgets; defer excess visibly."""
         jobs = load_jobs(db, campaign_id, world_id)
@@ -214,7 +220,7 @@ class BoundedEventDispatcher:
                 job.reason = "shadow_mode_no_mutation"
                 selected.append(job)
             else:
-                job.status = "completed"
+                job.status = "running" if mark_running else "completed"
                 job.reason = "selected"
                 selected.append(job)
             if autonomous:
@@ -225,5 +231,5 @@ class BoundedEventDispatcher:
             used_calls += job.estimated_calls
             used_tokens += job.estimated_tokens
 
-        save_jobs(db, campaign_id, world_id, jobs, commit=True)
+        save_jobs(db, campaign_id, world_id, jobs, commit=commit)
         return selected, deferred

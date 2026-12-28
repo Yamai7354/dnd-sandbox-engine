@@ -7,10 +7,13 @@ sandbox with bounded autonomous inhabitants, ecology and factions. Simulation ad
 
 ## Start here
 
+- [NOESIS finish plan and MSR research handoff](docs/noesis-finish-plan.md) — proposed final execution gates and scope freeze.
 - [Documentation index](docs/README.md)
 - [Current architecture and turn sequence](docs/architecture.md)
 - [Unified player actions](docs/player-action-resolution.md)
 - [Living world runtime](docs/living-world-runtime.md)
+- [Durable postcommit execution](docs/postcommit-runtime.md)
+- [Causal event distribution](docs/causal-event-distribution.md)
 - [Repository and API map](docs/repository-map.md)
 - [Sandbox game readiness and proposed direction](docs/sandbox-readiness.md)
 - [Implementation backlog](docs/tickets/README.md)

@@ -15,7 +15,9 @@ flowchart TD
     E --> DB
     ECO --> DB
     SLOT --> DB
-    DB --> G["Postcommit cognition and bounded scheduling"]
+    DB --> J["Durable postcommit jobs + causal event ledger"]
+    J --> DIST["Situated evidence distribution"]
+    DIST --> G["Postcommit cognition and one bounded scheduler batch"]
     G --> GW["Gateway: authority, revision and epoch guards"]
     GW --> DB
     G -.-> CMP["Read-only baseline comparison"]
@@ -64,6 +66,5 @@ and [architecture audit](reports/architecture-integration-audit.md).
 ## Remaining boundaries
 
 There is no independent wall-clock driver; diagnostics polling never advances
-time. Standalone encounter duration remains undefined. Postcommit governance
-and narrative memory projection are not one durable retryable continuation.
+time. Standalone encounter duration remains undefined. Postcommit governance and narrative memory projection now use the [durable queue](postcommit-runtime.md). The [matched simulation pilot](reports/emergent-simulation-pilot.md) uncovered a missing event propagation path; the [causal event ledger](causal-event-distribution.md) now distributes actual tick and gateway consequences, including local ecology signals, before the continuation completes.
 Generic scene affordances are not a complete universal action ontology.

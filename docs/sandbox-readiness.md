@@ -7,8 +7,7 @@ system map is [architecture](architecture.md), action execution is
 ownership and limits are in [living world](living-world-runtime.md).
 The [integration remediation report](reports/p11-p16-integration-remediation.md)
 and Architecture diagnostics supersede the older gap list. Independent
-wall-clock time, generic scene affordances, full live QA and durable
-postcommit recovery still need work.
+wall-clock time, generic scene affordances, full live QA and wider causal story evaluation still need work. The [causal event distribution](causal-event-distribution.md) closes the identified resolved-event propagation gap. See [durable postcommit execution](postcommit-runtime.md) for the recovery implementation.
 
 This is a code review, not a gameplay benchmark. Status means **wired**
 (connected in the current route/UI), **partial** (some code available but

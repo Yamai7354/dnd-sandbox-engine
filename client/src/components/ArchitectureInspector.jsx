@@ -10,8 +10,10 @@ export default function ArchitectureInspector({snapshot, error, token, onRefresh
   const [history, setHistory] = useState(false);
   const [saving, setSaving] = useState(false);
   const [switchError, setSwitchError] = useState("");
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState("");
   const scope = snapshot?.scope;
-  useEffect(() => { setSelected(null); setHistory(false); setSwitchError(""); }, [scope?.campaign_id, scope?.world_id, scope?.branch_generation]);
+  useEffect(() => { setSelected(null); setHistory(false); setSwitchError(""); setRetryError(""); }, [scope?.campaign_id, scope?.world_id, scope?.branch_generation]);
   if (error) return <div className="diag-card"><h3>Execution inspector unavailable</h3><p>{error}</p></div>;
   if (!snapshot) return <div className="diag-empty">Loading execution evidence…</div>;
   const current = snapshot.traces.filter(t => t.metadata.branch_generation === scope.branch_generation);
@@ -29,6 +31,17 @@ export default function ArchitectureInspector({snapshot, error, token, onRefresh
       await onRefresh();
     } catch (e) { setSwitchError(String(e.message || e)); } finally { setSaving(false); }
   };
+  const queue = snapshot.postcommit;
+  const retryJobs = async () => {
+    setRetrying(true); setRetryError("");
+    try {
+      const res = await fetch('/api/v2/diagnostics/postcommit/retry', {method:'POST', headers:{'Content-Type':'application/json', ...(token ? {'X-DND-Token':token}: {})}, body:JSON.stringify({
+        campaign_id:scope.campaign_id, world_id:scope.world_id, branch:scope.branch_generation
+      })});
+      if (!res.ok) { const body = await res.json().catch(()=>({})); throw new Error(body.detail || 'HTTP '+res.status); }
+      await onRefresh();
+    } catch(e) { setRetryError(String(e.message || e)); } finally { setRetrying(false); }
+  };
   const stages = Object.fromEntries(snapshot.stages.map(s=>[s.id,s]));
   const seen = new Set((trace?.anchors || []).map(a=>a.anchor.replace('arch:','')));
   const resolution = trace?.anchors.find(a=>a.anchor === "arch:action_resolution")?.detail?.route;
@@ -40,6 +53,33 @@ export default function ArchitectureInspector({snapshot, error, token, onRefresh
       <p className="intel-note">Observed checkpoints, not just configured modules. {snapshot.coverage_note}</p>
       <div className="arch-scope"><span>{scope.campaign_id} / {scope.world_id}</span><span>Branch {scope.branch_generation}</span><span>Revision {scope.revision}</span><span>World time {scope.world_time}m</span><span>{current.length} retained runs</span></div>
     </section>
+    {queue && <section className="diag-card">
+      <div className="arch-stage-head"><h3>Postcommit execution queue</h3>
+        <button className="diag-btn" disabled={retrying || !queue.jobs.some(j=>j.branch===scope.branch_generation && ['pending','running','failed'].includes(j.status))} onClick={retryJobs}>{retrying?'Recovering…':'Retry unfinished jobs'}</button>
+      </div>
+      <p className="intel-note">Persisted with the original action. Recovery does not replay the action or advance the clock. Failed governance blocks new gameplay until recovered; earlier branches are never executed.</p>
+      <div className="arch-scope">{['pending','running','failed','blocked','completed','skipped'].map(k=><span key={k}>{k}: {queue.counts[k] || 0}</span>)}</div>
+      {retryError && <p role="alert" className="arch-failed">{retryError}</p>}
+      <div className="arch-evidence">{queue.jobs.filter(j=>history || j.branch===scope.branch_generation).map(j=><div key={j.job_id}>
+        <div className="arch-stage-head"><strong>{j.kind.replaceAll('_',' ')}</strong><span className={'arch-status arch-'+(j.status==='completed'?'ok':j.status==='failed'||j.status==='blocked'?'failed':'warning')}>{j.status}</span></div>
+        <small>{j.event_id} · rev {j.revision} · branch {j.branch} · {j.world_time}m · {j.attempts} attempt(s)</small>
+        {!!j.depends_on.length && <p className="intel-note">Depends on {j.depends_on.map(id=>queue.jobs.find(x=>x.job_id===id)?.kind || id).join(', ')}</p>}
+        {j.outcome && Object.keys(j.outcome).length > 0 && <p className="intel-note">{details(j.outcome)}</p>}
+        {j.error && <p className="arch-failed">{j.error}</p>}
+      </div>)}</div>
+    </section>}
+    {snapshot.causal_events && <section className="diag-card">
+      <h3>Causal event distribution</h3>
+      <p className="intel-note">Resolved world facts and activity pulses are distinct. Recipients reflect local visibility, faction membership or explicit targeting; generated consequences are delivered without selecting another action batch.</p>
+      <div className="arch-scope">{['pending','delivered','shadow','suppressed'].map(k=><span key={k}>{k}: {snapshot.causal_events.counts[k] || 0}</span>)}</div>
+      <div className="arch-evidence">{snapshot.causal_events.events.filter(e=>history || e.branch===scope.branch_generation).map(e=><div key={e.branch+':'+e.event_id}>
+        <div className="arch-stage-head"><strong>{e.title}</strong><span className={'arch-status arch-'+(e.status==='delivered'?'ok':e.status==='pending'?'warning':'skipped')}>{e.status}</span></div>
+        <small>{e.event_id} · {e.source} · {e.world_time}m · rev {e.revision} · depth {e.depth} · {e.pulse?'pulse':e.discoverable?'discoverable':'private'}</small>
+        {!!e.parents.length && <p className="intel-note">Caused by: {e.parents.join(', ')}</p>}
+        {Object.entries(e.recipients).filter(([k,v])=>v.length).map(([k,v])=><p key={k} className="intel-note">{k}: {v.join(', ')}</p>)}
+        {e.reason && <p className="intel-note">{e.reason}</p>}
+      </div>)}</div>
+    </section>}
     {policy && <section className="diag-card">
       <h3>Autonomous decision authority</h3>
       <p className="intel-note">Exactly one policy can mutate each domain. Baseline is the deterministic control; governed uses cognition, scheduler and gateway. Disabled or shadow governance leaves the baseline in control.</p>

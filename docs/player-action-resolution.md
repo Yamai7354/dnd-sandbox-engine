@@ -25,7 +25,7 @@ flowchart TD
     E --> W["Shared elapsed-time tick"]
     T --> W
     N -->|"Non-OOC"| W
-    W --> DB[("Canonical SQLite transaction")]
+    W --> DB[("Canonical SQLite transaction + postcommit jobs")]
     N -->|"OOC: no elapsed time"| DB
     DB --> G["Governed committed-event follow-up"]
     G --> P["KG outbox / discovery-safe scene"]
@@ -88,8 +88,7 @@ the same turn ID with its original expected revision is safe; reusing the ID
 for different text is rejected. A pending dice check blocks both mechanical
 entry points. The structured scene route's UUID receipt is separate from
 the chat turn ID; two intentionally separate requests are separate actions.
-Governance runs after the canonical transaction: its completion is not yet
-a durable exactly-once continuation if the process crashes after committing.
+Governance runs after the canonical transaction via the [durable postcommit ledger](postcommit-runtime.md). A persisted original batch and typed proposal receipts support scoped recovery after interruption.
 
 ## Diagnostics
 

@@ -134,8 +134,8 @@ class NoesisGovernanceRuntime:
         """Restrict quest creation to meaningful unresolved situations (not routine travel/wait)."""
         if event.source in ("travel", "world_wait", "world_tick"):
             return False
-        if event.kind in ("clock_consequence", "faction_action"):
-            return True
+        if event.kind in ("clock_consequence", "faction_action", "scheduled"):
+            return event.discoverable
         if event.kind == "player_action":
             text = f"{event.title} {event.detail}".lower()
             hook_terms = (
@@ -345,10 +345,11 @@ class NoesisGovernanceRuntime:
         *,
         world_time: int | None = None,
         tick_summary: dict[str, Any] | None = None,
+        durable: bool = False,
     ) -> dict[str, Any]:
         """Async version of ``dispatch_committed_event`` for FastAPI endpoints."""
         return await self._dispatch_committed_event_impl(
-            db, campaign_id, world_id, event, world_time=world_time, use_async=True, tick_summary=tick_summary
+            db, campaign_id, world_id, event, world_time=world_time, use_async=True, tick_summary=tick_summary, durable=durable
         )
 
     def dispatch_committed_event(
@@ -387,6 +388,7 @@ class NoesisGovernanceRuntime:
         world_time: int | None = None,
         use_async: bool = True,
         tick_summary: dict[str, Any] | None = None,
+        durable: bool = False,
     ) -> dict[str, Any]:
         if self.switches.mode == "disabled":
             return {"enabled": False, "mode": "disabled", "event_id": event.event_id}
@@ -415,7 +417,7 @@ class NoesisGovernanceRuntime:
         epoch = sim.autonomous_epoch
         max_actor_jobs = (max(0, epoch.get("max_actors_per_tick", 8) - sum(a.last_acted_time == sim.world_time for a in sim.npc_actors))
                           if epoch.get("world_time") == sim.world_time else None)
-        if tick_summary and not tick_summary.get("delta_minutes"):
+        if (tick_summary and not tick_summary.get("delta_minutes")) or (durable and not tick_summary):
             max_actor_jobs = 0
             unavailable = unavailable | frozenset((AgentRole.FACTION, f.faction_id) for f in sim.faction_states)
         observe("authority", actor=owners["actor"], faction=owners["faction"], actor_cap=max_actor_jobs,
@@ -423,115 +425,189 @@ class NoesisGovernanceRuntime:
 
         from ..ecology import creature_context, choose_creature_action
 
-        # 1. Actor cognition & perception pass (explicitly honors ablation switches)
-        profiles = load_cognition_profiles(db, campaign_id, world_id)
-        for actor in sim.npc_actors:
-            kind = actor.role.split(":",1)[1] if actor.role.startswith("creature:") else "humanoid"
-            if kind not in ("animal","intelligent_creature","humanoid"):
-                kind = "animal"
-            if actor.npc_id not in profiles:
-                profiles[actor.npc_id] = migrate_npc_to_profile(actor, kind=kind)
-            elif actor.role.startswith("creature:"):
-                profiles[actor.npc_id].kind = kind
+        from .scheduler import ScheduledJob, load_jobs, save_jobs
+        dispatch_key = f"governance_dispatch:{rec.branch_generation}:{event.event_id}"
+        checkpoint = scoped_get(db, campaign_id, world_id, dispatch_key, None) if durable else None
+        if checkpoint and checkpoint.get("result") is not None:
+            return checkpoint["result"]
+        if checkpoint and checkpoint["world_time"] != eff_time:
+            raise RuntimeError("Cannot resume governance at a different world time")
 
-        subjective_claims_added = 0
-        omniscient_exposures = 0
-        subscribers: list[tuple[str, AgentRole, float]] = []
-        pressure_samples: list[dict[str, Any]] = []
+        def persist_checkpoint():
+            if durable:
+                scoped_set(db, campaign_id, world_id, dispatch_key, checkpoint, commit=True)
 
-        for actor in sim.npc_actors:
-            prof = profiles[actor.npc_id]
-            # No posthumous perception or scheduling. A retreating target can retain its final encounter.
-            if actor.status != "active" and not (actor.creature_state == "retreated" and actor.npc_id in event.affected_entities):
-                continue
-            animal_context = creature_context(sim,actor) if actor.species_id else None
-            if actor.species_id and animal_context is None:
-                continue  # Orphaned member: never reason as though it were a humanoid.
-            if animal_context:
-                prof.needs["resources"] = animal_context["hunger"]
-                prof.needs["safety"] = max(1-animal_context["hp_ratio"], prof.needs.get("safety",0)*0.8)
-                if event.interaction_kind == "attack" and actor.npc_id in event.affected_entities:
-                    prof.needs["safety"] = max(0.9,prof.needs["safety"])
-                    if event.event_id not in prof.experience_refs and self.switches.use_subjective_knowledge:
-                        adapt_from_experience(prof,target_id="player",disposition_delta=-0.25,routine="avoid_player")
-            new_ev = False
-            if self.switches.use_subjective_knowledge:
-                claim = perceive_event(prof, actor.location, event, world_time=eff_time, use_subjective_knowledge=True)
-                if claim is not None:
-                    subjective_claims_added += 1
-                    new_ev = True
+        if checkpoint is None:
+            causal_count = 0
+            if durable:
+                from .causal_distribution import deliver_pending
+                profiles, pressure_samples, subjective_claims_added, omniscient_exposures, enqueued, delivered = deliver_pending(
+                    db,campaign_id,world_id,sim,rec,self.switches,self.dispatcher,batch_id=event.event_id,
+                    excluded_roles=excluded_roles,initial=True,fallback_event=event if (tick_summary or {}).get("delta_minutes",0)>0 else None)
+                causal_count=len(delivered)
+                observe("cognition", actors=len(sim.npc_actors), evaluated=len(pressure_samples),
+                        claims_added=subjective_claims_added, omniscient_exposures=omniscient_exposures,
+                        shadow=self.switches.mode=="shadow", linked_creatures=sum(bool(a.species_id) and a.status=="active" for a in sim.npc_actors),
+                        animal_profiles=sum(p.kind=="animal" for p in profiles.values()))
             else:
-                # Subjective gating disabled: track omniscient exposure without situated claim recording.
-                omniscient_exposures += 1
-                new_ev = True
+                # 1. Actor cognition & perception pass (explicitly honors ablation switches)
+                profiles = load_cognition_profiles(db, campaign_id, world_id)
+                for actor in sim.npc_actors:
+                    kind = actor.role.split(":",1)[1] if actor.role.startswith("creature:") else "humanoid"
+                    if kind not in ("animal","intelligent_creature","humanoid"):
+                        kind = "animal"
+                    if actor.npc_id not in profiles:
+                        profiles[actor.npc_id] = migrate_npc_to_profile(actor, kind=kind)
+                    elif actor.role.startswith("creature:"):
+                        profiles[actor.npc_id].kind = kind
 
-            pressure = compute_actor_pressure(prof, has_new_evidence=new_ev)
-            prof.tier = assign_tier(
-                pressure,
-                active_threshold=self.switches.active_pressure_threshold,
-                prominent_threshold=self.switches.prominent_pressure_threshold,
-                adaptive=self.switches.use_adaptive_activation,
+                subjective_claims_added = 0
+                omniscient_exposures = 0
+                subscribers: list[tuple[str, AgentRole, float]] = []
+                pressure_samples: list[dict[str, Any]] = []
+
+                for actor in sim.npc_actors:
+                    prof = profiles[actor.npc_id]
+                    # No posthumous perception or scheduling. A retreating target can retain its final encounter.
+                    if actor.status != "active" and not (actor.creature_state == "retreated" and actor.npc_id in event.affected_entities):
+                        continue
+                    animal_context = creature_context(sim,actor) if actor.species_id else None
+                    if actor.species_id and animal_context is None:
+                        continue  # Orphaned member: never reason as though it were a humanoid.
+                    if animal_context:
+                        prof.needs["resources"] = animal_context["hunger"]
+                        prof.needs["safety"] = max(1-animal_context["hp_ratio"], prof.needs.get("safety",0)*0.8)
+                        if event.interaction_kind == "attack" and actor.npc_id in event.affected_entities:
+                            prof.needs["safety"] = max(0.9,prof.needs["safety"])
+                            if event.event_id not in prof.experience_refs and self.switches.use_subjective_knowledge:
+                                adapt_from_experience(prof,target_id="player",disposition_delta=-0.25,routine="avoid_player")
+                    new_ev = False
+                    if self.switches.use_subjective_knowledge:
+                        claim = perceive_event(prof, actor.location, event, world_time=eff_time, use_subjective_knowledge=True)
+                        if claim is not None:
+                            subjective_claims_added += 1
+                            new_ev = True
+                    else:
+                        # Subjective gating disabled: track omniscient exposure without situated claim recording.
+                        omniscient_exposures += 1
+                        new_ev = True
+
+                    pressure = compute_actor_pressure(prof, has_new_evidence=new_ev)
+                    prof.tier = assign_tier(
+                        pressure,
+                        active_threshold=self.switches.active_pressure_threshold,
+                        prominent_threshold=self.switches.prominent_pressure_threshold,
+                        adaptive=self.switches.use_adaptive_activation,
+                    )
+                    pressure_samples.append({"actor_id": actor.npc_id, "pressure": pressure, "tier": prof.tier,
+                                             "new_evidence": new_ev, "needs": dict(prof.needs),
+                                             "mechanical_ability": dict(prof.mechanical_ability),
+                                             "belief_count": len(prof.beliefs.claims),
+                                             "experience_count": len(prof.experience_refs),
+                                             "routine_count": len(prof.learned_routines)})
+                    if actor.status == "active" and self.switches.effective_mode("actor") != "disabled" and AgentRole.ACTOR not in excluded_roles:
+                        subscribers.append((actor.npc_id, AgentRole.ACTOR, pressure))
+
+                observe("cognition", actors=len(sim.npc_actors), evaluated=len(pressure_samples), claims_added=subjective_claims_added, omniscient_exposures=omniscient_exposures, shadow=self.switches.mode == "shadow", linked_creatures=sum(bool(a.species_id) and a.status == "active" for a in sim.npc_actors), animal_profiles=sum(p.kind == "animal" for p in profiles.values()))
+
+                # 2. Domain agent subscribers (gated by use_domain_coordination)
+                if self.switches.use_domain_coordination:
+                    if self.switches.effective_mode("quest") != "disabled":
+                        subscribers.append(("quest_mgr", AgentRole.QUEST, 0.75))
+                    if self.switches.effective_mode("faction") != "disabled" and AgentRole.FACTION not in excluded_roles:
+                        for fac in sim.faction_states:
+                            subscribers.append((fac.faction_id, AgentRole.FACTION, 0.7))
+                    if self.switches.effective_mode("story") != "disabled":
+                        subscribers.append(("story_mgr", AgentRole.STORY, 0.6))
+
+                enqueued = self.dispatcher.enqueue_from_event(
+                    db,
+                    campaign_id,
+                    world_id,
+                    event,
+                    subscribers=subscribers,
+                    branch_generation=rec.branch_generation,
+                    world_time=eff_time, commit=not durable,
+                )
+            selected, deferred = self.dispatcher.select_batch(
+                db,
+                campaign_id,
+                world_id,
+                branch_generation=rec.branch_generation,
+                excluded_roles=excluded_roles, max_actor_jobs=max_actor_jobs, unavailable_entities=unavailable,
+                commit=not durable, mark_running=durable,
             )
-            pressure_samples.append({"actor_id": actor.npc_id, "pressure": pressure, "tier": prof.tier,
-                                     "new_evidence": new_ev, "needs": dict(prof.needs),
-                                     "mechanical_ability": dict(prof.mechanical_ability),
-                                     "belief_count": len(prof.beliefs.claims),
-                                     "experience_count": len(prof.experience_refs),
-                                     "routine_count": len(prof.learned_routines)})
-            if actor.status == "active" and self.switches.effective_mode("actor") != "disabled" and AgentRole.ACTOR not in excluded_roles:
-                subscribers.append((actor.npc_id, AgentRole.ACTOR, pressure))
 
-        observe("cognition", actors=len(sim.npc_actors), evaluated=len(pressure_samples), claims_added=subjective_claims_added, omniscient_exposures=omniscient_exposures, shadow=self.switches.mode == "shadow", linked_creatures=sum(bool(a.species_id) and a.status == "active" for a in sim.npc_actors), animal_profiles=sum(p.kind == "animal" for p in profiles.values()))
+            observe("scheduler", queued=len(enqueued), selected=len(selected), deferred=len(deferred))
 
-        # 2. Domain agent subscribers (gated by use_domain_coordination)
-        if self.switches.use_domain_coordination:
-            if self.switches.effective_mode("quest") != "disabled":
-                subscribers.append(("quest_mgr", AgentRole.QUEST, 0.75))
-            if self.switches.effective_mode("faction") != "disabled" and AgentRole.FACTION not in excluded_roles:
-                for fac in sim.faction_states:
-                    subscribers.append((fac.faction_id, AgentRole.FACTION, 0.7))
-            if self.switches.effective_mode("story") != "disabled":
-                subscribers.append(("story_mgr", AgentRole.STORY, 0.6))
+            # 3. Execute selected jobs independently through MAR -> Gateway (using each job's original event!)
+            committed: list[dict[str, Any]] = []
+            rejected: list[dict[str, Any]] = []
+            shadow_logged: list[str] = []
+            actor_decisions: dict[str, str] = {}
+            comparisons: list[dict[str, Any]] = []
+            reasoning_counts = {"deterministic": 0, "model": 0}
+            processed_event_ids: dict[str, str] = {}
 
-        enqueued = self.dispatcher.enqueue_from_event(
-            db,
-            campaign_id,
-            world_id,
-            event,
-            subscribers=subscribers,
-            branch_generation=rec.branch_generation,
-            world_time=eff_time,
-        )
-        selected, deferred = self.dispatcher.select_batch(
-            db,
-            campaign_id,
-            world_id,
-            branch_generation=rec.branch_generation,
-            excluded_roles=excluded_roles, max_actor_jobs=max_actor_jobs, unavailable_entities=unavailable,
-        )
+            # Save initial cognition profiles before gateway commits so actor handlers can adapt them
+            if self.switches.mode != "shadow":
+                save_cognition_profiles(db, campaign_id, world_id, profiles, commit=not durable)
 
-        observe("scheduler", queued=len(enqueued), selected=len(selected), deferred=len(deferred))
+            checkpoint = {"world_time": eff_time, "selected": [j.model_dump(mode="json") for j in selected],
+                          "enqueued": len(enqueued), "deferred": len(deferred),
+                          "claims": subjective_claims_added, "exposures": omniscient_exposures,
+                          "pressure": pressure_samples, "finished": [], "proposals": {},
+                          "causal_events": causal_count, "consequence_events": 0,
+                          "committed": committed, "rejected": rejected, "shadow_logged": shadow_logged,
+                          "actor_decisions": actor_decisions, "comparisons": comparisons,
+                          "reasoning_counts": reasoning_counts, "processed_event_ids": processed_event_ids}
+            persist_checkpoint()
+        else:
+            selected = [ScheduledJob.model_validate(j) for j in checkpoint["selected"]]
+            enqueued = [None] * checkpoint["enqueued"]
+            deferred = [None] * checkpoint["deferred"]
+            profiles = load_cognition_profiles(db, campaign_id, world_id)
+            subjective_claims_added, omniscient_exposures = checkpoint["claims"], checkpoint["exposures"]
+            pressure_samples = checkpoint["pressure"]
+            committed, rejected = checkpoint["committed"], checkpoint["rejected"]
+            shadow_logged, actor_decisions = checkpoint["shadow_logged"], checkpoint["actor_decisions"]
+            comparisons, reasoning_counts = checkpoint["comparisons"], checkpoint["reasoning_counts"]
+            processed_event_ids = checkpoint["processed_event_ids"]
+            observe("scheduler", recovered=True, selected=len(selected), deferred=len(deferred))
 
-        # 3. Execute selected jobs independently through MAR -> Gateway (using each job's original event!)
-        committed: list[dict[str, Any]] = []
-        rejected: list[dict[str, Any]] = []
-        shadow_logged: list[str] = []
-        actor_decisions: dict[str, str] = {}
-        comparisons: list[dict[str, Any]] = []
-        reasoning_counts = {"deterministic": 0, "model": 0}
-        processed_event_ids: dict[str, str] = {}
+        async def submit_durable(job, hctx, proposal):
+            if ensure_session_record(db, campaign_id, world_id).branch_generation != rec.branch_generation:
+                raise RuntimeError("Governance branch changed before proposal submission")
+            if durable:
+                checkpoint["proposals"][job.job_id] = proposal.model_dump(mode="json")
+                persist_checkpoint()
+            return await self.submit_via_mar_async(db, hctx, proposal)
 
-        # Save initial cognition profiles before gateway commits so actor handlers can adapt them
-        if self.switches.mode != "shadow":
-            save_cognition_profiles(db, campaign_id, world_id, profiles, commit=True)
-
-        for job in selected:
+        async def process(job):
+            if durable and job.job_id in checkpoint["proposals"]:
+                proposal = Proposal.model_validate(checkpoint["proposals"][job.job_id])
+                receipt = self.gateway.get_receipt(db, campaign_id, world_id, proposal.proposal_id)
+                if receipt is not None and receipt.branch_generation == rec.branch_generation:
+                    accepted = receipt.status == "committed"
+                    res = {"accepted": accepted, "reason": receipt.reason, "revision": receipt.committed_revision}
+                else:
+                    assigned = frozenset({job.agent_id}) if job.role in (AgentRole.ACTOR, AgentRole.FACTION) else frozenset()
+                    hctx = self.host_context(db, campaign_id, world_id, agent_id=job.agent_id, role=job.role, assigned_entity_ids=assigned)
+                    res = await self.submit_via_mar_async(db, hctx, proposal)
+                target = committed if res.get("accepted") else rejected
+                target.append({"role": job.role.value, "agent_id": job.agent_id, "proposal_id": proposal.proposal_id,
+                               "revision": res.get("revision"), "reason": res.get("reason")})
+                for comparison in reversed(comparisons):
+                    if comparison["role"] == job.role.value and comparison["entity"] == job.agent_id:
+                        comparison.update(outcome="committed" if res.get("accepted") else "rejected", reason=res.get("reason"))
+                        break
+                return
             eff_mode = self.switches.effective_mode(job.role.value)
             if eff_mode == "shadow" or job.status == "shadow_logged":
                 shadow_logged.append(f"{job.role.value}:{job.agent_id}")
-                continue
+                return
             if eff_mode == "disabled":
-                continue
+                return
 
             # Resolve the job's ORIGINAL triggering event (never blindly substitute the latest event)
             fresh_sim = load_living_world(db, campaign_id, world_id)
@@ -546,10 +622,10 @@ class NoesisGovernanceRuntime:
             if job.role == AgentRole.ACTOR:
                 prof = load_cognition_profiles(db, campaign_id, world_id).get(job.agent_id) or profiles.get(job.agent_id)
                 if prof is None:
-                    continue
+                    return
                 actor = next((a for a in fresh_sim.npc_actors if a.npc_id == job.agent_id), None)
                 if actor is None or actor.status != "active" or actor.last_acted_time >= fresh_sim.world_time:
-                    continue
+                    return
                 baseline = propose_npc_action(actor, fresh_sim)["action"]
                 ctx_dict = build_actor_context(prof)
                 ctx_dict["resources"] = actor.resources
@@ -557,7 +633,7 @@ class NoesisGovernanceRuntime:
                     ctx_dict["omniscient_event"] = job_event.title
                 ecological = creature_context(fresh_sim,actor) if actor.species_id else None
                 if actor.species_id and ecological is None:
-                    continue
+                    return
                 if ecological:
                     # Use only the individual's local/targeted evidence; no omniscient intruder flag.
                     direct = job_event.discoverable and (actor.npc_id in job_event.affected_entities or
@@ -595,6 +671,8 @@ class NoesisGovernanceRuntime:
                     causal_refs=(CausalRef(ref_kind="event", ref_id=job_event.event_id),),
                     payload=payload,
                 )
+                if durable and rec.branch_generation:
+                    proposal = proposal.model_copy(update={"proposal_id": _safe_proposal_id(f"{proposal.proposal_id}:b{rec.branch_generation}")})
                 hctx = self.host_context(
                     db,
                     campaign_id,
@@ -603,14 +681,14 @@ class NoesisGovernanceRuntime:
                     role=AgentRole.ACTOR,
                     assigned_entity_ids=frozenset({job.agent_id}),
                 )
-                res = await self.submit_via_mar_async(db, hctx, proposal)
+                res = await submit_durable(job, hctx, proposal)
                 comparisons[-1]["outcome"] = "committed" if res.get("accepted") else "rejected"
                 comparisons[-1]["reason"] = res.get("reason")
                 if res.get("accepted"):
                     committed.append({"role": job.role.value, "agent_id": job.agent_id, "proposal_id": proposal.proposal_id, "revision": res.get("revision")})
                 else:
                     rejected.append({"role": job.role.value, "agent_id": job.agent_id, "proposal_id": proposal.proposal_id, "reason": res.get("reason")})
-                continue
+                return
 
             # Domain agent generates its own proposal from fresh canonical state & its original event
             proposal = self._propose_for_job(db, campaign_id, world_id, job, job_event, fresh_sim, fresh_rev)
@@ -624,8 +702,10 @@ class NoesisGovernanceRuntime:
             if proposal is None:
                 if job.role == AgentRole.FACTION and fac:
                     comparisons[-1]["outcome"] = "no_proposal"
-                continue
+                return
 
+            if durable and rec.branch_generation:
+                proposal = proposal.model_copy(update={"proposal_id": _safe_proposal_id(f"{proposal.proposal_id}:b{rec.branch_generation}")})
             assigned = frozenset({job.agent_id}) if job.role == AgentRole.FACTION else frozenset()
             hctx = self.host_context(
                 db,
@@ -635,7 +715,7 @@ class NoesisGovernanceRuntime:
                 role=job.role,
                 assigned_entity_ids=assigned,
             )
-            res = await self.submit_via_mar_async(db, hctx, proposal)
+            res = await submit_durable(job, hctx, proposal)
             if job.role == AgentRole.FACTION and fac:
                 comparisons[-1]["outcome"] = "committed" if res.get("accepted") else "rejected"
                 comparisons[-1]["reason"] = res.get("reason")
@@ -644,25 +724,66 @@ class NoesisGovernanceRuntime:
             else:
                 rejected.append({"role": job.role.value, "agent_id": job.agent_id, "proposal_id": proposal.proposal_id, "reason": res.get("reason")})
 
+        for job in selected:
+            if job.job_id in checkpoint["finished"]:
+                continue
+            if ensure_session_record(db, campaign_id, world_id).branch_generation != rec.branch_generation:
+                raise RuntimeError("Governance branch changed during dispatch")
+            await process(job)
+            checkpoint["finished"].append(job.job_id)
+            if durable:
+                jobs = load_jobs(db, campaign_id, world_id)
+                for stored in jobs:
+                    if stored.job_id == job.job_id and stored.status == "running":
+                        stored.status, stored.reason = "completed", "executed"
+                save_jobs(db, campaign_id, world_id, jobs, commit=False)
+                persist_checkpoint()
+
+        # Deliver gateway-generated facts immediately, but enqueue follow-on jobs
+        # for the next gameplay epoch: never select a fresh batch here.
+        if durable and not checkpoint.get("consequences_delivered"):
+            from ..causal_events import pending_events
+            from .causal_distribution import deliver_pending
+            if pending_events(db,campaign_id,world_id,rec.branch_generation):
+                fresh_sim = load_living_world(db,campaign_id,world_id)
+                _, _, new_claims, new_exposures, new_jobs, consequences = deliver_pending(
+                    db,campaign_id,world_id,fresh_sim,rec,self.switches,self.dispatcher,batch_id=event.event_id,
+                    excluded_roles=excluded_roles,initial=False)
+                checkpoint["consequence_events"] = len(consequences)
+                checkpoint["consequence_jobs"] = len(new_jobs)
+                checkpoint["claims"] += new_claims
+                checkpoint["exposures"] += new_exposures
+            checkpoint["consequences_delivered"] = True
+            persist_checkpoint()
+        subjective_claims_added = checkpoint["claims"]
+        omniscient_exposures = checkpoint["exposures"]
+
         observe("policy_comparison", status="ok" if comparisons else "skipped", compared=len(comparisons), matches=sum(c["match"] for c in comparisons), decisions=comparisons)
         observe("reasoning", status="ok" if selected and len(shadow_logged) < len(selected) else "skipped", deterministic=reasoning_counts["deterministic"], model=reasoning_counts["model"], shadow_jobs=len(shadow_logged))
         observe("gateway", status="warning" if rejected else ("ok" if committed else "skipped"), committed=len(committed), rejected=len(rejected))
 
         # Drain projections only when NOT in global shadow mode
-        if self.switches.mode != "shadow":
-            proj = self.drain_projections(db, campaign_id, world_id)
-        else:
+        if self.switches.mode == "shadow":
             proj = {"projected": 0, "failed": 0, "shadow_skipped": True}
+        elif durable:
+            proj = {"projected": 0, "failed": 0, "deferred_to_postcommit": True}
+        else:
+            proj = self.drain_projections(db, campaign_id, world_id)
 
-        observe("outbox", status="warning" if proj.get("failed") else ("skipped" if proj.get("shadow_skipped") else "ok"), projected=proj.get("projected", 0), failed=proj.get("failed", 0))
+        observe("outbox", status="warning" if proj.get("failed") else ("skipped" if proj.get("shadow_skipped") or proj.get("deferred_to_postcommit") else "ok"),
+                projected=proj.get("projected", 0), failed=proj.get("failed", 0),
+                deferred_to_postcommit=bool(proj.get("deferred_to_postcommit")))
         domain_committed = sum(1 for c in committed if c["role"] != AgentRole.ACTOR.value)
         actor_committed = sum(1 for c in committed if c["role"] == AgentRole.ACTOR.value)
         latest_rev = ensure_session_record(db, campaign_id, world_id).revision
-        return {
+        result = {
             "enabled": True,
             "mode": self.switches.mode,
             "revision": latest_rev,
             "event_id": event.event_id,
+            "causal_events": checkpoint.get("causal_events",0),
+            "consequence_events": checkpoint.get("consequence_events",0),
+            "consequence_jobs": checkpoint.get("consequence_jobs",0),
             "enqueued": len(enqueued),
             "selected": len(selected),
             "deferred": len(deferred),
@@ -684,6 +805,11 @@ class NoesisGovernanceRuntime:
             "projected": proj.get("projected", 0),
             "usage": self.usage_ledger.summary(),
         }
+        if durable:
+            checkpoint["result"] = result
+            persist_checkpoint()
+        return result
+
 
     def advance_branch_boundary(self, db, campaign_id: str, world_id: str) -> int:
         """Advance branch generation on undo/restore/reset and invalidate stale pending work."""

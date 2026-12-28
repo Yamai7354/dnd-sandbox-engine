@@ -302,26 +302,35 @@ class CampaignMemoryScope:
             if not getattr(episode, "channels", None):
                 self.last_error = "episode has no channels"
                 return False
-            if episode.episode_id in self._existing_episode_ids():
-                self.last_error = None
-                return True
+            # An episode anchor is not proof that every channel survived a crash.
+            all_stmts = getattr(self._kernel.store, "all_statements", None)
+            existing = [getattr(st, "properties", {}) or {} for st in all_stmts()
+                        if getattr(st, "namespace", None) == self.campaign_ns] if callable(all_stmts) else []
+            existing = [props for props in existing if props.get("episode_id") == episode.episode_id]
             # Anchor the episode to the player (and location) so it's never a floating island
             ep_entity = EntityCreate(label=episode.episode_id, type="Event", namespace=self.campaign_ns)
             base_props = {"episode_id": episode.episode_id, "location": episode.location, "intent": episode.intent}
             if revision is not None:
                 base_props["revision"] = revision
-            self.campaign_scope.ingest(
-                StatementCreate(
-                    subject=EntityCreate(label=f"player:{_slug(episode.player_id)}", type="Player", namespace=self.campaign_ns),
-                    relation=RelationCreate(label="experienced", type="experienced", namespace=self.campaign_ns),
-                    object=ep_entity,
-                    namespace=self.campaign_ns,
-                    provenance=ProvenanceRecord(source="narrator", source_id=episode.episode_id, extractor="dnd_three_state_admission"),
-                    properties=base_props,
+            if not any(not props.get("channel") for props in existing):
+                self.campaign_scope.ingest(
+                    StatementCreate(
+                        subject=EntityCreate(label=f"player:{_slug(episode.player_id)}", type="Player", namespace=self.campaign_ns),
+                        relation=RelationCreate(label="experienced", type="experienced", namespace=self.campaign_ns),
+                        object=ep_entity,
+                        namespace=self.campaign_ns,
+                        provenance=ProvenanceRecord(source="narrator", source_id=episode.episode_id, extractor="dnd_three_state_admission"),
+                        properties=base_props,
+                    )
                 )
-            )
             for rec in episode.channels:
+                if any(p.get("record_id") == rec.record_id or (
+                    not p.get("record_id") and p.get("channel") == rec.channel.value
+                    and p.get("owner_id") == rec.owner_id and p.get("text") == rec.text
+                ) for p in existing):
+                    continue
                 rec_props = rec.to_embedding_payload()
+                rec_props["record_id"] = rec.record_id
                 if revision is not None:
                     rec_props["revision"] = revision
                 self.campaign_scope.ingest(

@@ -210,7 +210,7 @@ def validate_and_apply_npc_proposal(
             due_time=state.world_time,
             kind="npc_action",
             title=f"{actor.name} acted ({action})",
-            detail=f"{actor.name} pursued '{proposal.get('goal', '')}'.",
+            detail=f"{actor.name} took the action {action}.",
             location=actor.location,
             affected_entities=[actor.npc_id],
             source=f"npc:{actor.npc_id}",
@@ -244,7 +244,10 @@ def apply_faction_step(fac: FactionState, op: FactionOperation, state: WorldSimu
     op.last_tick_time = state.world_time
     if fac.resources < op.resource_cost:
         op.status = "paused"
-        return "paused", None
+        return "paused", WorldEvent(kind="faction_action",title=f"{fac.name} paused {op.label}",
+            detail="Insufficient operation resources.",affected_entities=[fac.faction_id,op.op_id],
+            source=f"faction:{fac.faction_id}",status="resolved",resolved_at=state.world_time,
+            due_time=state.world_time,discoverable=False)
     fac.resources -= op.resource_cost
     op.progress += 1
     if op.progress >= op.required_progress:
@@ -350,6 +353,7 @@ def advance_world_time(
     max_events_per_tick: int = 12,
     actor_owner: Literal["baseline", "governed"] = "baseline",
     faction_owner: Literal["baseline", "governed"] = "baseline",
+    resolved_sink: list[WorldEvent] | None = None,
 ) -> dict[str, Any]:
     """Advance in-game time deterministically through ordered simulation phases.
 
@@ -361,6 +365,7 @@ def advance_world_time(
         observe("clock", status="skipped", reason="duplicate_action")
         return {"skipped_duplicate": True, "world_time": state.world_time}
 
+    initial_event_ids = {e.event_id for e in state.resolved_events}
     delta = max(0, int(minutes))
     prev_time = state.world_time
     state.world_time += delta
@@ -417,7 +422,8 @@ def advance_world_time(
             if ev is not None:
                 state.resolved_events.append(ev)
                 resolved_this_tick.append(ev.event_id)
-                factions_progressed.append(f"{fac.name}:{op.label}")
+                if outcome != "paused":
+                    factions_progressed.append(f"{fac.name}:{op.label}")
 
     observe("factions", status="ok" if delta and faction_owner == "baseline" else "skipped", owner=faction_owner, progressed=len(factions_progressed), available=len(state.faction_states))
 
@@ -458,6 +464,9 @@ def advance_world_time(
 
     observe("clocks_quests", clocks_resolved=len(clocks_resolved), quests_expired=len(quests_expired))
 
+    # Capture immutable event snapshots BEFORE the bounded display history is trimmed.
+    if resolved_sink is not None:
+        resolved_sink.extend(e.model_copy(deep=True) for e in state.resolved_events if e.event_id not in initial_event_ids)
     # Bound resolved event history to avoid unbounded growth
     state.resolved_events = state.resolved_events[-200:]
 

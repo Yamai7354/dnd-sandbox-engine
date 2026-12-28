@@ -278,6 +278,7 @@ class WorldTransactionGateway:
 
         # 5. Stage + validate + atomic local commit
         sim = load_living_world(db, cid, wid)
+        before_event_ids = {e.event_id for e in sim.resolved_events}
         try:
             ok, reason, events, outbox_specs = handler(db, host_ctx, proposal, sim)
             if not ok:
@@ -308,7 +309,13 @@ class WorldTransactionGateway:
             for ev in events:
                 ev.status = "resolved"
                 ev.resolved_at = sim.world_time
-                sim.resolved_events.append(ev)
+                if not any(existing.event_id==ev.event_id for existing in sim.resolved_events):
+                    sim.resolved_events.append(ev)
+            # Persist emitted consequences alongside the authoritative receipt.
+            from ..causal_events import stage_events
+            stage_events(db,cid,wid,branch=session.branch_generation,revision=new_rev,
+                         events=[e for e in sim.resolved_events if e.event_id not in before_event_ids],
+                         parents=[r.ref_id for r in proposal.causal_refs if r.ref_kind=="event"])
             save_living_world(db, cid, wid, sim, commit=False)
 
             outbox = load_outbox(db, cid, wid)

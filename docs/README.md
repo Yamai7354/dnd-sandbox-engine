@@ -4,6 +4,11 @@ Current integration reviewed 2026-12-28. Historical guides and phase reports ret
 
 | Guide | Contents |
 | --- | --- |
+| [NOESIS finish plan](noesis-finish-plan.md) | Proposed fixed release gates, bounded offline MSR precursor experiments, and stop conditions |
+| [F0 Antigravity handoff](design/noesis-f0-handoff.md) | Architecture freeze, selective checkpoint inventory, historical evidence and acceptance gate |
+| [Causal event distribution](causal-event-distribution.md) | Actual event delivery, situated recipients, depth and shared budget; [verification](reports/causal-event-distribution.md) |
+| [Durable postcommit execution](postcommit-runtime.md) | Atomic job staging, batch/proposal recovery and diagnostics |
+| [Emergent simulation pilot](reports/emergent-simulation-pilot.md) | Matched baseline/governed world experiment and observed event propagation gap |
 | [Unified player action resolution](player-action-resolution.md) | Chat and structured mechanics, route validation, receipts, diagrams |
 | [Living world runtime](living-world-runtime.md) | Time, authority, population-to-individual lifecycle, diagrams |
 | [Fantasy roadmap](noesis-fantasy-roadmap.md) | P11-P16 and release work |

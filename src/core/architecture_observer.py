@@ -21,6 +21,7 @@ PATHS = {
     "wait_world_time": ("wait", "Explicit world-time advance"),
     "rest_party": ("rest", "Rest"),
     "resolve_encounter_route": ("encounter", "Encounter resolution"),
+    "intervene_faction": ("intervention", "Faction intervention"),
 }
 
 
@@ -59,10 +60,12 @@ STAGES = [
     ("creature_lifecycle", "Population to individual lifecycle", "Bounded local materialization, anonymous population, and retired individuals"),
     ("clocks_quests", "Threats & quests", "Triggered clocks and expiry"),
     ("commit", "Canonical commit", "SQLite revision commit; world state now authoritative"),
+    ("postcommit", "Durable postcommit work", "Scoped persisted jobs, completion and retry status"),
     ("memory_admission", "Memory admission", "Three-state episodic admission"),
     ("memory_projection", "Narrative memory projection", "KG and vector indexing after commit"),
     ("governance", "Governance dispatch", "Committed-event runtime; switch-aware"),
     ("authority", "Autonomous decision authority", "One owner per domain, actor slot cap and availability"),
+    ("causal_distribution", "Causal event distribution", "Committed event ledger, recipient boundaries, shared tick budget"),
     ("cognition", "Subjective cognition", "Perception, beliefs, pressure and tiers"),
     ("scheduler", "Agent scheduler", "Queued, selected and deferred actor/domain jobs"),
     ("policy_comparison", "Read-only policy comparison", "Baseline counterfactual vs governed decision and gateway outcome"),
@@ -75,7 +78,7 @@ STAGES = [
 # Reviewed call paths, not inferred runtime edges. Values are ordered checkpoints
 # expected on a successful non-duplicate execution (optional stages can be skipped).
 TICK = ["clock", "events", "npc_policy", "factions", "ecology", "clocks_quests", "creature_lifecycle"]
-GOV = ["governance", "authority", "cognition", "scheduler", "policy_comparison", "reasoning", "gateway", "outbox"]
+GOV = ["governance", "authority", "causal_distribution", "cognition", "scheduler", "policy_comparison", "reasoning", "gateway", "outbox"]
 EXPECTED = {
     "freeform": ["request", "action_resolution", "intent", "recall", "narration", *TICK, "commit", "memory_admission", "memory_projection", *GOV, "response"],
     "freeform_mechanical": ["request", "action_resolution", "action", *TICK, "commit", *GOV, "response"],
@@ -85,6 +88,7 @@ EXPECTED = {
     "wait": ["request", *TICK, "commit", *GOV, "response"],
     "rest": ["request", "action", *TICK, "commit", *GOV, "response"],
     "encounter": ["request", "action", "commit", *GOV, "response"],
+    "intervention": ["request", "commit", *GOV, "response"],
 }
 
 GAPS = [
@@ -93,7 +97,8 @@ GAPS = [
     {"id":"population_actor_gap", "severity":"major", "title":"Population ecology is not individual creature cognition", "evidence":"Local members now materialize from the canonical habitat ledger, with linked health, individual profiles, encounter reactions, and scarcity retirement.", "status":"remediated"},
     {"id":"offline_clock", "severity":"limitation", "title":"No independent wall-clock simulation", "evidence":"Time advances through game actions or explicit wait; diagnostics polling is read-only. No background world clock is wired.", "status":"open"},
     {"id":"freeform_actions", "severity":"major", "title":"Explicit chat actions share the mechanical executor", "evidence":"Visible affordances and known travel routes use the same locked transactions as buttons; unknown/ambiguous explicit targets clarify. Unrecognized prose remains narrative, not arbitrary executable action.", "status":"remediated"},
-    {"id":"postcommit_recovery", "severity":"major", "title":"Derived continuation is not fully durable", "evidence":"Canonical turn replay is protected, but postcommit memory/governance completion is not a single retryable job; OOC can still trigger governance.", "status":"open"},
+    {"id":"postcommit_recovery", "severity":"major", "title":"Postcommit continuation recovery", "evidence":"Atomic enqueue, durable admission/projection, selected governance batch and proposal checkpoints, explicit retry; old branches never resume. Optional unavailable vector service is reported separately.", "status":"remediated"},
+    {"id":"resolved_event_propagation", "severity":"major", "title":"Resolved world events reach situated recipients", "evidence":"Re-run: two local NPCs perceived the flood in both worlds, a causal flood story thread appeared, no generic wait stories. Branch-scoped event ledger captures actual tick/gateway facts and one shared scheduler batch; hidden and distant evidence checked.", "status":"remediated"},
     {"id":"encounter_time", "severity":"limitation", "title":"Standalone encounter resolution does not advance time", "evidence":"The encounter route commits rewards, vitals and governance without a world tick; encounter duration is not defined.", "status":"open"},
     {"id":"freeform_time", "severity":"major", "title":"Freeform turns did not tick the living world", "evidence":"Shared advance_world_time is now invoked before the freeform canonical commit; OOC turns skip elapsed time.", "status":"remediated"},
     {"id":"rest_dispatch", "severity":"major", "title":"Rest did not dispatch governance", "evidence":"Rest now dispatches a committed event after the canonical tick and save.", "status":"remediated"},

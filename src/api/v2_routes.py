@@ -393,6 +393,14 @@ def build_v2_router(
         async def handle(self, scope, receive, send):
             config = PATHS.get(self.name) if scope.get("method") == "POST" else None
             if not config:
+                # Serialize other writes (including branch changes and world switches)
+                # with gameplay, but never acquire the lock twice on the retry route.
+                if scope.get("method") in ("POST", "PUT", "PATCH", "DELETE") and self.name != "retry_postcommit":
+                    cid, wid = _active_ids()
+                    async with _lock_registry.get(cid, wid):
+                        if _active_ids() != (cid, wid):
+                            raise HTTPException(status_code=409, detail="Active world changed.")
+                        return await super().handle(scope, receive, send)
                 return await super().handle(scope, receive, send)
             cid, wid = _active_ids()
             rec = _get_session_rec()
@@ -411,9 +419,17 @@ def build_v2_router(
                     complete = True
                 await send(message)
             try:
-                await super().handle(scope, receive, tracked_send)
+                async with _lock_registry.get(cid, wid):
+                    from core.postcommit import load_jobs, TERMINAL
+                    if _active_ids() != (cid, wid):
+                        raise HTTPException(status_code=409, detail="Active world changed.")
+                    if any(j.kind == "governance" and j.branch == _get_session_rec().branch_generation
+                           and j.status not in TERMINAL for j in load_jobs(db, cid, wid)):
+                        raise HTTPException(status_code=409, detail="Committed world event needs recovery. Retry postcommit jobs in Diagnostics before advancing.")
+                    await super().handle(scope, receive, tracked_send)
                 status = "ok" if complete and http_status and http_status < 400 else "failed"
             except BaseException as exc:
+                db.rollback()
                 http_status = getattr(exc, "status_code", http_status)
                 status = "rejected" if http_status and 400 <= http_status < 500 else "failed"
                 raise
@@ -848,14 +864,21 @@ def build_v2_router(
         own_progress = progress is None
         if own_progress:
             progress = StoneglassProgress.model_validate(_sget("stoneglass_progress", {}) or {})
+        from core.causal_events import stage_events
+        before_ids = {e.event_id for e in state.resolved_events}
+        recent_events = []
         # Materialize bounded local actors before the tick so they participate in its owner policy.
         created = prepare_local_creatures(loc, progress, state, bp)
+        recent_events.extend(e.model_copy(deep=True) for e in state.resolved_events if e.event_id not in before_ids)
         summary = advance_world_time(state, actor_owner=switches.autonomous_owner("actor"),
-                                     faction_owner=switches.autonomous_owner("faction"), **kwargs)
+                                     faction_owner=switches.autonomous_owner("faction"), resolved_sink=recent_events, **kwargs)
         # Reconcile the quest guardian after a scarcity loss without resurrecting it.
         created += prepare_local_creatures(loc, progress, state, bp)
         if own_progress and bp:
             _sset("stoneglass_progress", progress.model_dump(), commit=False)
+        recent_events.extend(e for e in state.resolved_events if e.event_id not in before_ids)
+        rec = _get_session_rec()
+        stage_events(db,cid,wid,branch=rec.branch_generation,revision=rec.revision+1,events=recent_events)
         ec = ecology_snapshot(state)
         observe("creature_lifecycle", status="ok" if state.ecology else "skipped",
                 materialized=len(created), linked=ec["linked"], anonymous=ec["anonymous"], retired=len(ec["retired"]))
@@ -881,6 +904,8 @@ def build_v2_router(
         discoverable: bool = True,
         tick_summary: dict[str, Any] | None = None,
         interaction_kind: str = "",
+        switch_snapshot: dict | None = None,
+        durable: bool = False,
     ) -> dict[str, Any]:
         """Dispatch a committed gameplay event through the switch-gated governance runtime.
 
@@ -893,8 +918,13 @@ def build_v2_router(
 
         t0 = time.monotonic()
         cid, wid = _active_ids()
-        switches = load_switches(db, cid, wid)
+        from core.governance.switches import GovernanceSwitches
+        switches = GovernanceSwitches.model_validate(switch_snapshot) if switch_snapshot is not None else load_switches(db, cid, wid)
         if switches.mode == "disabled":
+            if durable:
+                from core.causal_events import suppress_pending
+                suppress_pending(db,cid,wid,_get_session_rec().branch_generation,event_id,"governance disabled")
+                db.commit()
             observe("governance", status="skipped", mode="disabled")
             return {"enabled": False, "mode": "disabled", "revision": _get_session_rec().revision}
         observe("governance", mode=switches.mode, event_kind=kind)
@@ -925,7 +955,7 @@ def build_v2_router(
             llm_router=getattr(pipeline, "router", None),
         )
         try:
-            full_result = await rt.dispatch_committed_event_async(db, cid, wid, ev, world_time=lw.world_time, tick_summary=tick_summary)
+            full_result = await rt.dispatch_committed_event_async(db, cid, wid, ev, world_time=lw.world_time, tick_summary=tick_summary, durable=durable)
             dur_ms = (time.monotonic() - t0) * 1000.0
             trace_store.pin(
                 tid,
@@ -950,13 +980,20 @@ def build_v2_router(
                     "world_time": lw.world_time,
                     "branch_generation": _get_session_rec().branch_generation,
                     "subjective_claims_added": full_result.get("subjective_claims_added"),
+                    "causal_events": full_result.get("causal_events"),
+                    "consequence_events": full_result.get("consequence_events"),
                     "omniscient_exposures": full_result.get("omniscient_exposures"),
                     "projected": full_result.get("projected"),
                     "revision": full_result.get("revision"),
                 },
             )
             trace_store.finish_trace(tid, status="ok", metadata={"revision": full_result.get("revision")})
-            return rt.public_summary(full_result, revision=_get_session_rec().revision)
+            result = rt.public_summary(full_result, revision=ensure_session_record(db, cid, wid).revision)
+            if durable:
+                result.update(proposals_committed=full_result.get("proposals_committed", 0),
+                              proposals_rejected=full_result.get("proposals_rejected", 0),
+                              causal_events=full_result.get("causal_events",0), consequence_events=full_result.get("consequence_events",0))
+            return result
         except Exception as exc:
             observe("governance", status="failed", error_type=type(exc).__name__)
             dur_ms = (time.monotonic() - t0) * 1000.0
@@ -969,6 +1006,172 @@ def build_v2_router(
             )
             trace_store.finish_trace(tid, status="failed", error=f"{type(exc).__name__}: {exc}")
             raise
+
+    def _stage_followup(*, revision, event_id, admission=None, governance=True, turn_id=None, **event):
+        from core.postcommit import enqueue
+        from core.governance.integration import load_switches
+        cid, wid = _active_ids()
+        rec = _get_session_rec()
+        if governance:
+            from core.causal_events import stage_events
+            from core.living_world import WorldEvent
+            lw = load_living_world(db,cid,wid)
+            source = event.get("source","gameplay_api")
+            root_pulse = source in ("world_wait","rest")
+            root = next((e for e in lw.resolved_events if e.event_id==event_id),None)
+            if root is None:
+                root = WorldEvent(event_id=event_id,kind=event["kind"],title=event["title"],detail=event.get("detail",""),
+                    location=event.get("location",""),affected_entities=event.get("affected_entities") or [],source=source,
+                    status="resolved",resolved_at=lw.world_time,due_time=lw.world_time,
+                    discoverable=event.get("discoverable",True),interaction_kind=event.get("interaction_kind",""))
+            stage_events(db,cid,wid,branch=rec.branch_generation,revision=revision,events=[root],pulse=root_pulse)
+            if not root_pulse and (event.get("tick_summary") or {}).get("delta_minutes",0)>0:
+                pulse = WorldEvent(event_id=f"pulse:{event_id}",kind="clock_consequence",title="World activity opportunity",
+                    source="world_tick",status="resolved",resolved_at=lw.world_time,due_time=lw.world_time,discoverable=False)
+                stage_events(db,cid,wid,branch=rec.branch_generation,revision=revision,events=[pulse],pulse=True)
+        payload = {"event_id": event_id, "turn_id": turn_id, **event,
+                   "switch_snapshot": load_switches(db, cid, wid).model_dump(mode="json")} if governance else None
+        enqueue(db, cid, wid, event_id=event_id, branch=rec.branch_generation, revision=revision,
+                world_time=load_living_world(db, cid, wid).world_time, governance=payload, admission=admission)
+
+    async def _drain_followup(cid, wid, *, event_id=None, limit=20, kinds=None):
+        from core.postcommit import load_jobs, put_job, TERMINAL
+        from core.memory.three_state import AdmissionProposal
+        from core.governance.integration import NoesisGovernanceRuntime
+        from core.governance.switches import GovernanceSwitches
+        if (cid, wid) != _active_ids():
+            raise HTTPException(status_code=409, detail="Active world changed.")
+        rec = _get_session_rec()
+        branch = rec.branch_generation
+        scope = _active_scope()
+        ran = 0
+        for job in load_jobs(db, cid, wid):
+            if job.branch != branch:
+                if job.status not in TERMINAL:
+                    job.status = "superseded"
+                    put_job(db, cid, wid, job)
+                continue
+            if job.status in TERMINAL or (event_id is not None and job.event_id != event_id) or (kinds is not None and job.kind not in kinds):
+                continue
+            if ran >= limit:
+                break
+            current = {j.job_id: j for j in load_jobs(db, cid, wid)}
+            deps = [current.get(d) for d in job.depends_on]
+            if any(d is None or d.status not in ("completed", "skipped") for d in deps):
+                continue
+            if _active_ids() != (cid, wid) or _get_session_rec().branch_generation != branch:
+                break
+            if job.kind == "governance" and load_living_world(db, cid, wid).world_time != job.world_time:
+                job.status, job.error = "blocked", "World time advanced before this event could dispatch."
+                put_job(db, cid, wid, job)
+                continue
+            if job.status == "blocked":
+                continue
+            job.status, job.error = "running", ""
+            job.attempts += 1
+            put_job(db, cid, wid, job)
+            ran += 1
+            try:
+                if job.kind == "admission":
+                    payload = dict(job.payload)
+                    turn_id = payload.pop("turn_id")
+                    proposal = await evaluate_turn_admission(**payload, decision_client=pipeline.decision)
+                    if ensure_session_record(db, cid, wid).branch_generation != branch:
+                        job.status = "superseded"
+                        put_job(db, cid, wid, job)
+                        continue
+                    job.result = proposal.model_dump(mode="json")
+                    turn = find_turn(db, cid, wid, turn_id)
+                    if turn:
+                        turn.admitted = bool(proposal.promote and proposal.episode)
+                        upsert_turn_record(db, turn, commit=False)
+                    observe("memory_admission", admitted=bool(proposal.promote and proposal.episode))
+                elif job.kind == "memory_projection":
+                    proposal = AdmissionProposal.model_validate(deps[0].result)
+                    turn = find_turn(db, cid, wid, job.payload["turn_id"])
+                    indexed = False
+                    errors = []
+                    if proposal.promote and proposal.episode:
+                        ep = proposal.episode
+                        kg_ok = scope.record_episode(ep, revision=job.revision)
+                        if not kg_ok:
+                            errors.append(scope.last_error or "KG episode write failed")
+                        elif scope._qdrant_store is None:
+                            job.result["vector_status"] = "disabled"
+                        else:
+                            vecs = await pipeline.embed.embed([c.text for c in ep.channels])
+                            if ensure_session_record(db, cid, wid).branch_generation != branch:
+                                job.status = "superseded"
+                                put_job(db, cid, wid, job)
+                                continue
+                            if vecs and len(vecs) == len(ep.channels) and all(vecs):
+                                indexed = all([scope.upsert_vector(entity_id=c.record_id, vector=v, text=c.text,
+                                    model=getattr(pipeline.embed, "model", "embedding"), metadata=c.to_embedding_payload(), revision=job.revision)
+                                    for c, v in zip(ep.channels, vecs)])
+                                job.result["vector_status"] = "indexed" if indexed else "failed"
+                                if not indexed:
+                                    errors.append(scope.last_error or "Vector upsert failed")
+                            else:
+                                job.result["vector_status"] = "unavailable"
+                                errors.append("Embedding service unavailable; KG episode retained for retry.")
+                    if turn:
+                        turn.indexed, turn.projection_errors = indexed, errors
+                        upsert_turn_record(db, turn, commit=False)
+                    job.result.update(indexed=indexed, errors=errors)
+                    observe("memory_projection", status="warning" if errors or (proposal.promote and not indexed) else ("ok" if indexed else "skipped"), indexed=indexed, errors=len(errors))
+                    if errors:
+                        # Persist error and turn status together with failed job.
+                        job.status, job.error = "failed", "; ".join(errors)
+                        put_job(db, cid, wid, job)
+                        continue
+                elif job.kind == "governance":
+                    job.result = await _run_governance_after_commit(**{k: v for k,v in job.payload.items() if k != "turn_id"}, durable=True)
+                else:
+                    parent = deps[0]
+                    sw = GovernanceSwitches.model_validate(parent.payload["switch_snapshot"])
+                    if sw.mode in ("disabled", "shadow"):
+                        job.status = "skipped"
+                        put_job(db, cid, wid, job)
+                        continue
+                    rt = NoesisGovernanceRuntime(switches=sw, memory_scope=scope)
+                    job.result = rt.drain_projections(db, cid, wid)
+                    observe("outbox", status="warning" if job.result.get("failed") else "ok",
+                            projected=job.result.get("projected", 0), failed=job.result.get("failed", 0))
+                    if job.result.get("failed"):
+                        raise RuntimeError("KG outbox projection failed")
+                if ensure_session_record(db, cid, wid).branch_generation != branch:
+                    db.rollback()
+                    job.status = "superseded"
+                else:
+                    job.status = "completed"
+                put_job(db, cid, wid, job)
+            except Exception as exc:
+                db.rollback()
+                job.status, job.error = "failed", f"{type(exc).__name__}: {exc}"
+                put_job(db, cid, wid, job)
+                observe("postcommit", status="failed", kind=job.kind, error_type=type(exc).__name__)
+        jobs = [j for j in load_jobs(db, cid, wid) if j.branch == branch and (event_id is None or j.event_id == event_id)]
+        observe("postcommit", jobs=len(jobs), pending=sum(j.status not in TERMINAL for j in jobs))
+        return jobs
+
+    async def _finish_followup(event_id):
+        from core.postcommit import TERMINAL
+        cid, wid = _active_ids()
+        jobs = await _drain_followup(cid, wid, event_id=event_id)
+        governance = next((j for j in jobs if j.kind == "governance"), None)
+        result = {k: v for k, v in governance.result.items() if k in ("enabled","mode","revision")} if governance else {"enabled": False, "mode": "skipped"}
+        result["revision"] = ensure_session_record(db, cid, wid).revision
+        result["postcommit_pending"] = any(j.status not in TERMINAL for j in jobs)
+        # A narrative turn already exists in the same canonical commit. Refresh its
+        # final revision on recovery, including mechanical chat turns.
+        for job in jobs:
+            tid = job.payload.get("turn_id")
+            if tid:
+                turn = find_turn(db, cid, wid, tid)
+                if turn:
+                    turn.response_revision = result["revision"]
+                    upsert_turn_record(db, turn)
+        return result
 
     # ── Sessions / Campaign & World Identity (DND-002) ───────────────────────
 
@@ -1173,8 +1376,7 @@ def build_v2_router(
             action_id = uuid.UUID(body.action_id).hex
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid action ID") from exc
-        async with _lock_registry.get(cid, wid):
-            return await _execute_scene_action_locked(body, cid, wid, action_id)
+        return await _execute_scene_action_locked(body, cid, wid, action_id)
 
     async def _execute_scene_action_locked(body, cid, wid, action_id, *, turn=None):
         from core.stoneglass import StoneglassProgress, interact, prepare_local_creatures
@@ -1202,6 +1404,7 @@ def build_v2_router(
         if not char or char.get("dead"):
             raise HTTPException(status_code=400, detail="Your hero cannot act.")
         living = load_living_world(db, cid, wid)
+        scene_before_events = {e.event_id for e in living.resolved_events}
         merchants = load_merchants(db, cid, wid)
         resolved = list(_sget("resolved_encounters", []) or [])
         gold, loc = _load_player()
@@ -1214,6 +1417,10 @@ def build_v2_router(
                 blueprint=_sget("world_blueprint", {}), character=char, inventory=inventory_engine,
                 gold=gold, merchants=merchants, resolved_ids=resolved, event_id=event_id)
             observe("action", kind=entity["kind"], minutes=outcome.minutes)
+            from core.causal_events import stage_events
+            rec = _get_session_rec()
+            stage_events(db,cid,wid,branch=rec.branch_generation,revision=rec.revision+1,
+                         events=[e for e in living.resolved_events if e.event_id not in scene_before_events],parents=[event_id])
             clocks = _load_scoped_clocks()
             tick_summary = _advance_gameplay_time(living, minutes=outcome.minutes, action_id=event_id, clocks=clocks, progress=progress)
             living.resolved_events.append(WorldEvent(event_id=event_id, title=outcome.title, detail=outcome.text,
@@ -1253,12 +1460,24 @@ def build_v2_router(
             _save_scoped_clocks(clocks, commit=False)
             append_journal_entry(db, cid, wid, PlayerJournalEntry(event_id=event_id, category=outcome.category,
                 title=outcome.title, detail=outcome.text), commit=False)
-            append_session_message(db, cid, wid, "user", next(a["label"] for a in entity["actions"] if a["id"] == body.action) + f" — {entity['title']}", commit=False)
+            append_session_message(db, cid, wid, "user", turn.player_input if turn else next(a["label"] for a in entity["actions"] if a["id"] == body.action) + f" — {entity['title']}", commit=False)
             append_session_message(db, cid, wid, "assistant", outcome.text + (f"\n\n{outcome.roll}" if outcome.roll else ""), commit=False)
             revision = bump_revision(db, cid, wid, commit=False)
             if turn:
                 turn.damage_taken = max(0, (turn.hp or 0) - (char.get("hp") or 0))
                 _record_mechanical_turn(turn, revision, outcome.text + (f"\n\n{outcome.roll}" if outcome.roll else ""), loc, char, outcome.roll)
+            _stage_followup(revision=revision, turn_id=turn.turn_id if turn else None,
+                event_id=event_id,
+                kind="player_action",
+                title=outcome.title,
+                detail=outcome.text[:240],
+                location=loc,
+                affected_entities=[entity["id"]],
+                source="scene_interaction",
+                interaction_kind=body.action if entity["kind"] == "creature" else "",
+                tick_summary=tick_summary,
+                discoverable=True,
+            )
             db.commit()
             observe("commit", revision=revision, world_time=living.world_time)
         except ValueError as exc:
@@ -1270,18 +1489,7 @@ def build_v2_router(
             _restore_scope_inventory(cid, wid)
             raise
         _record_world_tick(tick_summary, "scene_interaction")
-        gov_summary = await _run_governance_after_commit(
-            event_id=event_id,
-            kind="player_action",
-            title=outcome.title,
-            detail=outcome.text[:240],
-            location=loc,
-            affected_entities=[entity["id"]],
-            source="scene_interaction",
-            interaction_kind=body.action if entity["kind"] == "creature" else "",
-            tick_summary=tick_summary,
-            discoverable=True,
-        )
+        gov_summary = await _finish_followup(event_id)
         if turn:
             turn.response_revision = gov_summary["revision"]
             upsert_turn_record(db, turn)
@@ -1565,609 +1773,559 @@ def build_v2_router(
                 detail="Client-supplied roll_result is rejected; use server-owned pending check_id via /api/v2/checks/{check_id}/resolve.",
             )
 
-        lock = _lock_registry.get(cid, wid)
-        async with lock:
-            rec = _get_session_rec()
-            # DND-003: idempotent turn_id replay
-            existing_turn = find_turn(db, cid, wid, turn_id)
-            if existing_turn is not None and existing_turn.status == "committed":
-                if existing_turn.player_input != body.message:
-                    raise HTTPException(status_code=409, detail="Turn ID already used for another action.")
-                observe("intent", status="skipped", reason="idempotent_turn_replay")
-                async def _replay_sse():
-                    yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': existing_turn.response_revision if existing_turn.response_revision is not None else existing_turn.revision, 'idempotent_replay': True, 'committed': True, 'text': existing_turn.dm_reply, 'location': existing_turn.location, 'clocks_ticked': existing_turn.clocks_ticked, 'hp': existing_turn.hp, 'max_hp': existing_turn.max_hp, 'damage_taken': existing_turn.damage_taken, 'player_dead': existing_turn.player_dead, 'admitted': existing_turn.admitted, 'indexed': existing_turn.indexed, 'projection_errors': existing_turn.projection_errors})}\n\n"
-                return StreamingResponse(_replay_sse(), media_type="text/event-stream")
+        rec = _get_session_rec()
+        # DND-003: idempotent turn_id replay
+        existing_turn = find_turn(db, cid, wid, turn_id)
+        if existing_turn is not None and existing_turn.status == "committed":
+            if existing_turn.player_input != body.message:
+                raise HTTPException(status_code=409, detail="Turn ID already used for another action.")
+            observe("intent", status="skipped", reason="idempotent_turn_replay")
+            async def _replay_sse():
+                yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': existing_turn.response_revision if existing_turn.response_revision is not None else existing_turn.revision, 'idempotent_replay': True, 'committed': True, 'text': existing_turn.dm_reply, 'location': existing_turn.location, 'clocks_ticked': existing_turn.clocks_ticked, 'hp': existing_turn.hp, 'max_hp': existing_turn.max_hp, 'damage_taken': existing_turn.damage_taken, 'player_dead': existing_turn.player_dead, 'admitted': existing_turn.admitted, 'indexed': existing_turn.indexed, 'projection_errors': existing_turn.projection_errors})}\n\n"
+            return StreamingResponse(_replay_sse(), media_type="text/event-stream")
 
-            # DND-003: stale revision check
-            if body.expected_revision is not None and body.expected_revision != rec.revision:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Stale campaign revision {body.expected_revision}; current revision is {rec.revision}.",
-                )
-            # Resolve only explicit, currently exposed mechanical affordances.
-            if not body.check_id:
-                from core.action_intents import resolve_scene_intent
-                scene = _stoneglass_scene()
-                resolved = resolve_scene_intent(body.message, scene)
-                observe("action_resolution", route=resolved.status, action=resolved.action)
-                if resolved.status == "clarify":
-                    async def _clarification():
-                        yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'committed': False, 'text': resolved.message})}\n\n"
-                    return StreamingResponse(_clarification(), media_type="text/event-stream")
-                if resolved.status == "matched":
-                    previous_hp = (_load_scoped_character() or {}).get("hp")
-                    turn = TurnRecord(turn_id=turn_id, campaign_id=cid, world_id=wid,
-                        revision=rec.revision, player_id=body.player_id, player_input=body.message,
-                        intent=resolved.action, hp=previous_hp)
-                    try:
-                        if resolved.action == "travel":
-                            result = await _execute_travel_locked(TravelBody(destination=resolved.target, expected_revision=rec.revision), cid, wid, turn=turn)
-                        else:
-                            action_id = uuid.uuid5(uuid.NAMESPACE_URL, f"noesis:{cid}:{wid}:{rec.branch_generation}:{turn_id}").hex
-                            result = await _execute_scene_action_locked(SceneInteractionBody(campaign_id=cid,
-                                world_id=wid, entity_id=resolved.entity_id, action=resolved.action,
-                                action_id=action_id, expected_revision=rec.revision), cid, wid, action_id, turn=turn)
-                    except Exception:
-                        db.rollback()
-                        raise
-                    async def _mechanical_reply():
-                        payload = {"type": "done", "turn_id": turn_id, "revision": result["revision"],
-                            "committed": True, "text": turn.dm_reply, "location": turn.location,
-                            "hp": turn.hp, "max_hp": turn.max_hp, "player_dead": turn.player_dead,
-                            "damage_taken": turn.damage_taken,
-                            "admitted": False, "indexed": False, "governance": result["governance"]}
-                        yield f"data: {json.dumps(payload)}\n\n"
-                    return StreamingResponse(_mechanical_reply(), media_type="text/event-stream")
-
-            ruleset = _get_ruleset()
-            vitals = _load_scoped_character() or {"name": "Adventurer", "level": 1, "ac": 12}
-            max_hp = int(vitals.get("max_hp") or 20)
-            if vitals.get("hp") is None:
-                vitals["max_hp"] = max_hp
-                vitals["hp"] = max_hp
-                vitals["dead"] = False
-                _save_scoped_character(vitals)
-            if vitals.get("dead") and ruleset.stakes != "plot_armor":
-                raise HTTPException(status_code=409, detail="Character is dead. Click Start Story with new_run=true to begin a new run.")
-
-            # Check if resuming a server-owned PendingCheck (DND-004)
-            pending_check: PendingCheck | None = None
-            roll_outcome = None
-            if body.check_id:
-                checks = load_pending_checks(db, cid, wid)
-                pending_check = checks.get(body.check_id)
-                if pending_check is None:
-                    raise HTTPException(status_code=404, detail=f"Pending check '{body.check_id}' not found.")
-                if pending_check.campaign_id != cid or pending_check.world_id != wid:
-                    raise HTTPException(status_code=409, detail="Pending check belongs to a different campaign/world.")
-                if pending_check.status != "resolved" or not pending_check.outcome:
-                    raise HTTPException(status_code=409, detail=f"Pending check '{body.check_id}' is not resolved yet.")
-                if pending_check.turn_id and pending_check.turn_id != turn_id:
-                    turn_id = pending_check.turn_id
-                from core.ruleset import RollOutcome
-                roll_outcome = RollOutcome.model_validate(pending_check.outcome)
-                intent = pending_check.intent
-                scene_mood = "tense"
-                rules_fit = True
-                story_shifted = False
-                reply_mode = "action_beat"
-                assessment = {"difficulty": pending_check.difficulty, "advantage": pending_check.advantage, "needs_roll": True}
-                should_roll = True
-            else:
-                assessment = await pipeline.assess_turn(body.message, genre=ruleset.genre)
-                intent = assessment["intent"]
-                scene_mood = assessment["scene_mood"]
-                rules_fit = assessment.get("rules_fit", True)
-                story_shifted = assessment.get("story_shifted", False)
-                reply_mode = assessment.get("reply_mode", "calm_beat")
-                should_roll = (
-                    ruleset.core_roll != "diceless"
-                    and (body.roll_check or (rules_fit and assessment["needs_roll"]))
-                )
-
-            # Stage character mutation — do NOT commit HP/damage until stream succeeds (DND-003)
-            observe("intent", intent=intent, needs_roll=should_roll, rules_fit=rules_fit)
-            staged_vitals = dict(vitals)
-            damage_taken = 0
-            player_dead = False
-            staged_events: list[tuple[str, str, str, dict[str, Any]]] = []
-            if should_roll:
-                adv = (
-                    body.advantage
-                    if body.advantage in ("advantage", "disadvantage")
-                    else assessment.get("advantage")
-                )
-                dc = body.dc if body.dc is not None else ruleset.difficulty_bands.get(assessment["difficulty"])
-
-                if roll_outcome is None and not body.roll_check and not body.auto_roll:
-                    chk = create_pending_check(
-                        db,
-                        PendingCheck(
-                            campaign_id=cid,
-                            world_id=wid,
-                            turn_id=turn_id,
-                            revision=rec.revision,
-                            ruleset_id=ruleset.id,
-                            core_roll=ruleset.core_roll,
-                            label=f"{intent.title()} Check",
-                            intent=intent,
-                            message=body.message,
-                            player_id=body.player_id,
-                            modifier=body.modifier,
-                            dc=dc,
-                            difficulty=assessment["difficulty"],
-                            advantage=adv,
-                        ),
-                    )
-                    upsert_turn_record(
-                        db,
-                        TurnRecord(
-                            turn_id=turn_id,
-                            campaign_id=cid,
-                            world_id=wid,
-                            revision=rec.revision,
-                            status="awaiting_roll",
-                            player_id=body.player_id,
-                            player_input=body.message,
-                            intent=intent,
-                            check_id=chk.check_id,
-                        ),
-                    )
-
-                    async def _roll_prompt_sse():
-                        yield f"data: {json.dumps({'type': 'roll_required', 'turn_id': turn_id, 'revision': rec.revision, 'check_id': chk.check_id, 'core_roll': ruleset.core_roll, 'intent': intent, 'label': chk.label, 'dc': dc, 'difficulty': assessment['difficulty'], 'advantage': adv, 'modifier': body.modifier, 'message': body.message})}\n\n"
-                    return StreamingResponse(_roll_prompt_sse(), media_type="text/event-stream")
-
-                if roll_outcome is None:
-                    roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=dc, advantage=adv)
-                if (
-                    ruleset.stakes != "plot_armor"
-                    and roll_outcome.outcome in ("failure", "critical_failure")
-                    and (intent in ("combat", "cast", "travel") or assessment["difficulty"] in ("hard", "deadly"))
-                ):
-                    is_crit_fail = roll_outcome.outcome == "critical_failure"
-                    severity = await pipeline.assess_damage_severity(
-                        player_input=body.message,
-                        intent=intent,
-                        critical_failure=is_crit_fail,
-                    )
-                    dmg_map = {"none": (0, 0), "minor": (1, 4), "serious": (1, 6), "lethal": (2, 6)}
-                    n_dice, sides = dmg_map.get(severity, (1, 6))
-                    if n_dice > 0 and is_crit_fail:
-                        n_dice += 1
-                    damage_taken = sum(random.randint(1, sides) for _ in range(n_dice)) if n_dice > 0 else 0
-                    if damage_taken > 0:
-                        new_hp = max(0, int(staged_vitals.get("hp", 20)) - damage_taken)
-                        staged_vitals["hp"] = new_hp
-                        staged_vitals["dead"] = new_hp <= 0
-                        player_dead = staged_vitals["dead"]
-                        dmg_note = (
-                            f" — TOOK {damage_taken} DAMAGE ({severity}, HP {new_hp}/{staged_vitals['max_hp']})"
-                            + (" — PLAYER DIED! Narrate defeat honestly." if player_dead else "")
-                        )
-                        roll_outcome = roll_outcome.model_copy(update={"summary": roll_outcome.summary + dmg_note})
-                        staged_events.append((
-                            "damage",
-                            f"Took {damage_taken} damage ({severity})",
-                            dmg_note,
-                            {"hp": new_hp, "max_hp": staged_vitals["max_hp"], "severity": severity},
-                        ))
-                if pending_check is None:
-                    staged_events.append(("dice_roll", f"{intent.title()} Check", roll_outcome.summary, roll_outcome.model_dump()))
-
-            undo_before = _build_turn_undo_snapshot()
-            query_vecs = await pipeline.embed.embed([body.message])
-            semantic_snippets = (
-                scope.search_semantic(
-                    query_vecs[0],
-                    top_k=8,
-                    retired_world_ids=set(rec.retired_world_ids),
-                    max_revision=rec.revision,
-                )
-                if query_vecs and query_vecs[0]
-                else []
+        # DND-003: stale revision check
+        if body.expected_revision is not None and body.expected_revision != rec.revision:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Stale campaign revision {body.expected_revision}; current revision is {rec.revision}.",
             )
-            all_lore = _load_scoped_lore()
-            pinned_lore = [e.to_snippet() for e in all_lore if e.pinned]
-            candidate_lore = [e.to_snippet() for e in all_lore if not e.pinned]
-            catalog_hints: list[str] = []
-            if intent in ("combat", "use_item", "cast", "investigate"):
-                cat_labels = _load_catalog_labels()
-                if cat_labels:
-                    low_msg = body.message.lower()
-                    matched = [c for c in cat_labels if any(w in c.lower() for w in low_msg.split() if len(w) > 3)]
-                    pool = matched[:40] if matched else cat_labels[:40]
-                    catalog_hints = await pipeline.rerank_list(body.message, pool, top_n=3)
-
-            kgk_snippets = scope.recall_recent(limit=8)
-            combined_snippets: list[str] = []
-            for s in candidate_lore + list(body.memory_snippets) + semantic_snippets + kgk_snippets + catalog_hints:
-                if s and s not in combined_snippets and s not in pinned_lore:
-                    combined_snippets.append(s)
-            reranked = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
-            recalled = pinned_lore + reranked
-            recent_msgs = load_session_messages(db, cid, wid, limit=10, legacy_fallback=_is_legacy_default())
-            history_text = "\n".join(f"{m['role']}: {m['content']}" for m in recent_msgs)
-            snapshot = _snapshot(player_id=body.player_id)
-            _, current_loc = _load_player()
-            director_notes = _load_scoped_director()
-            pruned_notes = director_notes
-            if director_notes is not None and len(director_notes.chapter_summaries) > 4:
-                kept_chapters = await pipeline.rerank_list(
-                    body.message, director_notes.chapter_summaries, top_n=4
-                )
-                pruned_notes = director_notes.model_copy(update={"chapter_summaries": kept_chapters})
-
-            local_ctx = scope.recall_local_world_context(current_loc, body.message)
-            has_graph_world = any(
-                local_ctx.get(k) for k in ("location_lines", "npc_lines", "faction_lines", "quest_lines")
-            )
-            if has_graph_world:
-                if len(local_ctx.get("faction_lines") or []) > 3:
-                    local_ctx["faction_lines"] = await pipeline.rerank_list(
-                        body.message, local_ctx["faction_lines"], top_n=3
-                    )
-                if len(local_ctx.get("quest_lines") or []) > 3:
-                    local_ctx["quest_lines"] = await pipeline.rerank_list(
-                        body.message, local_ctx["quest_lines"], top_n=3
-                    )
-                director_text = format_scratchpad_for_prompt(pruned_notes, local_ctx)
-            else:
-                director_text = format_director_notes_for_prompt(pruned_notes)
-
-            # DND-016: only TRIGGERED (not yet resolved) clocks emit consequence directives
-            living_state = load_living_world(db, cid, wid)
-            grounded_block = build_grounded_narration_context(living_state, current_location=current_loc)
-            local_scene = _stoneglass_scene()
-            if local_scene:
-                grounded_block += "\nSTONEGLASS: These objects are physically present: " + ", ".join(f"{e['title']} ({e['kind']})" for e in local_scene["entities"])
-                grounded_block += "\nOnly committed nearby-object interactions or known-route travel can change local clues, creatures, merchant stock, quest status or location. Narrate roleplay freely without claiming an uncommitted clue, reward, combat victory or quest completion."
-                if local_scene["quest"]:
-                    grounded_block += f"\nOpening quest status: {local_scene['quest']['status']}"
-                known = load_discovery(db, cid, wid).facts
-                if known:
-                    grounded_block += "\nPlayer's discovered facts: " + "; ".join(f.label for f in known[-10:])
-            director_text = (grounded_block + "\n\n" + director_text).strip()
-            observe("recall", semantic_count=len(semantic_snippets), kg_count=len(kgk_snippets), recalled_count=len(recalled), local_graph=has_graph_world)
-
-            triggered_clocks = [
-                c for c in _load_scoped_clocks()
-                if (c.status == "triggered") or (c.completed and c.status == "active")
-            ]
-            if triggered_clocks:
-                cat_lines = "\n".join(
-                    f"- {c.label}: {c.consequence or 'The threat strikes immediately and irreversibly!'}"
-                    for c in triggered_clocks[:3]
-                )
-                director_text = (
-                    "### CONSEQUENCE DUE — RESOLVE ONCE ON SCREEN\n"
-                    "These clocks just filled and have NOT been resolved yet:\n"
-                    + cat_lines
-                    + "\n\n"
-                    + director_text
-                ).strip()
-            if not rules_fit and not body.roll_check:
-                director_text = (
-                    "RULE FLEXIBILITY: Strict mechanical rules do NOT fit this beat — "
-                    "prioritize natural story flow, genre logic, and player agency over forced DCs.\n\n"
-                    + director_text
-                ).strip()
-
-            earned_interrupt = False
-            is_quiet_turn = (not should_roll) and intent in ("roleplay", "ooc") and not story_shifted
-            if triggered_clocks:
-                is_quiet_turn = False
-                earned_interrupt = True
-            elif is_quiet_turn and director_notes is not None:
-                earned_interrupt = await pipeline.check_earned_interrupt(
-                    player_input=body.message,
-                    planned_beats=director_notes.next_beats,
-                    secret_twists=director_notes.secret_twists,
-                )
-                if earned_interrupt:
-                    is_quiet_turn = False
-
-            steer_parts: list[str] = []
-            mode_hint = REPLY_MODE_HINTS.get(reply_mode)
-            if mode_hint:
-                steer_parts.append(f"MODE ({reply_mode}): {mode_hint}")
-            if reply_mode == "conversation" or intent == "persuade":
-                npc_vibe = await pipeline.pick_npc_voice(player_input=body.message, location=current_loc)
-                if npc_vibe:
-                    steer_parts.append(f"NPC VOICE: {npc_vibe}.")
-            if steer_parts:
-                director_text = ("\n".join(steer_parts) + "\n\n" + director_text).strip()
-
-            if earned_interrupt and not triggered_clocks:
-                director_text = (
-                    "INTERRUPT NOW: The player just walked into a planned trap, ambush, or twist from your notebook! "
-                    "Spring it immediately and naturally — break the quiet.\n\n"
-                    + director_text
-                ).strip()
-            elif is_quiet_turn:
-                director_text = (
-                    "QUIET TURN: Nothing urgent is happening right now. Reply briefly (2–4 plain, natural sentences) "
-                    "and do NOT invent an ambush, alarm, or emergency just to create action.\n\n"
-                    + director_text
-                ).strip()
-
-            start_revision, start_branch = rec.revision, rec.branch_generation
-            async def _sse():
-                meta = {
-                    "type": "meta",
-                    "provisional": True,
-                    "turn_id": turn_id,
-                    "revision": rec.revision,
-                    "intent": intent,
-                    "scene_mood": scene_mood,
-                    "roll": roll_outcome.model_dump() if roll_outcome else None,
-                    "hp": staged_vitals.get("hp"),
-                    "max_hp": staged_vitals.get("max_hp"),
-                    "damage_taken": damage_taken,
-                    "player_dead": player_dead,
-                }
-                yield f"data: {json.dumps(meta)}\n\n"
-                collected: list[str] = []
+        # Resolve only explicit, currently exposed mechanical affordances.
+        if not body.check_id:
+            from core.action_intents import resolve_scene_intent
+            scene = _stoneglass_scene()
+            resolved = resolve_scene_intent(body.message, scene)
+            observe("action_resolution", route=resolved.status, action=resolved.action)
+            if resolved.status == "clarify":
+                async def _clarification():
+                    yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'committed': False, 'text': resolved.message})}\n\n"
+                return StreamingResponse(_clarification(), media_type="text/event-stream")
+            if resolved.status == "matched":
+                previous_hp = (_load_scoped_character() or {}).get("hp")
+                turn = TurnRecord(turn_id=turn_id, campaign_id=cid, world_id=wid,
+                    revision=rec.revision, player_id=body.player_id, player_input=body.message,
+                    intent=resolved.action, hp=previous_hp)
                 try:
-                    async for tok in pipeline.stream_turn(
-                        ruleset=ruleset,
-                        state_snapshot=snapshot,
-                        recalled_snippets=recalled,
-                        history_text=history_text,
+                    if resolved.action == "travel":
+                        result = await _execute_travel_locked(TravelBody(destination=resolved.target, expected_revision=rec.revision), cid, wid, turn=turn)
+                    else:
+                        action_id = uuid.uuid5(uuid.NAMESPACE_URL, f"noesis:{cid}:{wid}:{rec.branch_generation}:{turn_id}").hex
+                        result = await _execute_scene_action_locked(SceneInteractionBody(campaign_id=cid,
+                            world_id=wid, entity_id=resolved.entity_id, action=resolved.action,
+                            action_id=action_id, expected_revision=rec.revision), cid, wid, action_id, turn=turn)
+                except Exception:
+                    db.rollback()
+                    raise
+                async def _mechanical_reply():
+                    payload = {"type": "done", "turn_id": turn_id, "revision": result["revision"],
+                        "committed": True, "text": turn.dm_reply, "location": turn.location,
+                        "hp": turn.hp, "max_hp": turn.max_hp, "player_dead": turn.player_dead,
+                        "damage_taken": turn.damage_taken,
+                        "admitted": False, "indexed": False, "governance": result["governance"]}
+                    yield f"data: {json.dumps(payload)}\n\n"
+                return StreamingResponse(_mechanical_reply(), media_type="text/event-stream")
+
+        ruleset = _get_ruleset()
+        vitals = _load_scoped_character() or {"name": "Adventurer", "level": 1, "ac": 12}
+        max_hp = int(vitals.get("max_hp") or 20)
+        if vitals.get("hp") is None:
+            vitals["max_hp"] = max_hp
+            vitals["hp"] = max_hp
+            vitals["dead"] = False
+            _save_scoped_character(vitals)
+        if vitals.get("dead") and ruleset.stakes != "plot_armor":
+            raise HTTPException(status_code=409, detail="Character is dead. Click Start Story with new_run=true to begin a new run.")
+
+        # Check if resuming a server-owned PendingCheck (DND-004)
+        pending_check: PendingCheck | None = None
+        roll_outcome = None
+        if body.check_id:
+            checks = load_pending_checks(db, cid, wid)
+            pending_check = checks.get(body.check_id)
+            if pending_check is None:
+                raise HTTPException(status_code=404, detail=f"Pending check '{body.check_id}' not found.")
+            if pending_check.campaign_id != cid or pending_check.world_id != wid:
+                raise HTTPException(status_code=409, detail="Pending check belongs to a different campaign/world.")
+            if pending_check.status != "resolved" or not pending_check.outcome:
+                raise HTTPException(status_code=409, detail=f"Pending check '{body.check_id}' is not resolved yet.")
+            if pending_check.turn_id and pending_check.turn_id != turn_id:
+                turn_id = pending_check.turn_id
+            from core.ruleset import RollOutcome
+            roll_outcome = RollOutcome.model_validate(pending_check.outcome)
+            intent = pending_check.intent
+            scene_mood = "tense"
+            rules_fit = True
+            story_shifted = False
+            reply_mode = "action_beat"
+            assessment = {"difficulty": pending_check.difficulty, "advantage": pending_check.advantage, "needs_roll": True}
+            should_roll = True
+        else:
+            assessment = await pipeline.assess_turn(body.message, genre=ruleset.genre)
+            intent = assessment["intent"]
+            scene_mood = assessment["scene_mood"]
+            rules_fit = assessment.get("rules_fit", True)
+            story_shifted = assessment.get("story_shifted", False)
+            reply_mode = assessment.get("reply_mode", "calm_beat")
+            should_roll = (
+                ruleset.core_roll != "diceless"
+                and (body.roll_check or (rules_fit and assessment["needs_roll"]))
+            )
+
+        # Stage character mutation — do NOT commit HP/damage until stream succeeds (DND-003)
+        observe("intent", intent=intent, needs_roll=should_roll, rules_fit=rules_fit)
+        staged_vitals = dict(vitals)
+        damage_taken = 0
+        player_dead = False
+        staged_events: list[tuple[str, str, str, dict[str, Any]]] = []
+        if should_roll:
+            adv = (
+                body.advantage
+                if body.advantage in ("advantage", "disadvantage")
+                else assessment.get("advantage")
+            )
+            dc = body.dc if body.dc is not None else ruleset.difficulty_bands.get(assessment["difficulty"])
+
+            if roll_outcome is None and not body.roll_check and not body.auto_roll:
+                chk = create_pending_check(
+                    db,
+                    PendingCheck(
+                        campaign_id=cid,
+                        world_id=wid,
+                        turn_id=turn_id,
+                        revision=rec.revision,
+                        ruleset_id=ruleset.id,
+                        core_roll=ruleset.core_roll,
+                        label=f"{intent.title()} Check",
+                        intent=intent,
+                        message=body.message,
+                        player_id=body.player_id,
+                        modifier=body.modifier,
+                        dc=dc,
+                        difficulty=assessment["difficulty"],
+                        advantage=adv,
+                    ),
+                )
+                upsert_turn_record(
+                    db,
+                    TurnRecord(
+                        turn_id=turn_id,
+                        campaign_id=cid,
+                        world_id=wid,
+                        revision=rec.revision,
+                        status="awaiting_roll",
+                        player_id=body.player_id,
                         player_input=body.message,
                         intent=intent,
-                        roll_outcome=roll_outcome,
-                        director_notes=director_text,
-                    ):
-                        collected.append(tok)
-                        yield f"data: {json.dumps({'type': 'token', 'provisional': True, 'turn_id': turn_id, 'text': tok})}\n\n"
-                except Exception as exc:
-                    observe("narration", status="failed", error_type=type(exc).__name__)
-                    # Leave NO partial authoritative mutation on generation failure
-                    upsert_turn_record(
-                        db,
-                        TurnRecord(
-                            turn_id=turn_id,
-                            campaign_id=cid,
-                            world_id=wid,
-                            revision=rec.revision,
-                            status="failed",
-                            player_id=body.player_id,
-                            player_input=body.message,
-                            intent=intent,
-                            committed=False,
-                            error=str(exc),
-                        ),
+                        check_id=chk.check_id,
+                    ),
+                )
+
+                async def _roll_prompt_sse():
+                    yield f"data: {json.dumps({'type': 'roll_required', 'turn_id': turn_id, 'revision': rec.revision, 'check_id': chk.check_id, 'core_roll': ruleset.core_roll, 'intent': intent, 'label': chk.label, 'dc': dc, 'difficulty': assessment['difficulty'], 'advantage': adv, 'modifier': body.modifier, 'message': body.message})}\n\n"
+                return StreamingResponse(_roll_prompt_sse(), media_type="text/event-stream")
+
+            if roll_outcome is None:
+                roll_outcome = roll_check(ruleset, modifier=body.modifier, dc=dc, advantage=adv)
+            if (
+                ruleset.stakes != "plot_armor"
+                and roll_outcome.outcome in ("failure", "critical_failure")
+                and (intent in ("combat", "cast", "travel") or assessment["difficulty"] in ("hard", "deadly"))
+            ):
+                is_crit_fail = roll_outcome.outcome == "critical_failure"
+                severity = await pipeline.assess_damage_severity(
+                    player_input=body.message,
+                    intent=intent,
+                    critical_failure=is_crit_fail,
+                )
+                dmg_map = {"none": (0, 0), "minor": (1, 4), "serious": (1, 6), "lethal": (2, 6)}
+                n_dice, sides = dmg_map.get(severity, (1, 6))
+                if n_dice > 0 and is_crit_fail:
+                    n_dice += 1
+                damage_taken = sum(random.randint(1, sides) for _ in range(n_dice)) if n_dice > 0 else 0
+                if damage_taken > 0:
+                    new_hp = max(0, int(staged_vitals.get("hp", 20)) - damage_taken)
+                    staged_vitals["hp"] = new_hp
+                    staged_vitals["dead"] = new_hp <= 0
+                    player_dead = staged_vitals["dead"]
+                    dmg_note = (
+                        f" — TOOK {damage_taken} DAMAGE ({severity}, HP {new_hp}/{staged_vitals['max_hp']})"
+                        + (" — PLAYER DIED! Narrate defeat honestly." if player_dead else "")
                     )
-                    yield f"data: {json.dumps({'type': 'error', 'turn_id': turn_id, 'committed': False, 'message': str(exc)})}\n\n"
-                    return
+                    roll_outcome = roll_outcome.model_copy(update={"summary": roll_outcome.summary + dmg_note})
+                    staged_events.append((
+                        "damage",
+                        f"Took {damage_taken} damage ({severity})",
+                        dmg_note,
+                        {"hp": new_hp, "max_hp": staged_vitals["max_hp"], "severity": severity},
+                    ))
+            if pending_check is None:
+                staged_events.append(("dice_roll", f"{intent.title()} Check", roll_outcome.summary, roll_outcome.model_dump()))
 
-                full_reply = "".join(collected).strip()
-                observe("narration", chunks=len(collected))
+        undo_before = _build_turn_undo_snapshot()
+        query_vecs = await pipeline.embed.embed([body.message])
+        semantic_snippets = (
+            scope.search_semantic(
+                query_vecs[0],
+                top_k=8,
+                retired_world_ids=set(rec.retired_world_ids),
+                max_revision=rec.revision,
+            )
+            if query_vecs and query_vecs[0]
+            else []
+        )
+        all_lore = _load_scoped_lore()
+        pinned_lore = [e.to_snippet() for e in all_lore if e.pinned]
+        candidate_lore = [e.to_snippet() for e in all_lore if not e.pinned]
+        catalog_hints: list[str] = []
+        if intent in ("combat", "use_item", "cast", "investigate"):
+            cat_labels = _load_catalog_labels()
+            if cat_labels:
+                low_msg = body.message.lower()
+                matched = [c for c in cat_labels if any(w in c.lower() for w in low_msg.split() if len(w) > 3)]
+                pool = matched[:40] if matched else cat_labels[:40]
+                catalog_hints = await pipeline.rerank_list(body.message, pool, top_n=3)
 
-                # Stage & commit authoritative state AFTER generation completes (DND-003)
-                clocks = _load_scoped_clocks()
-                ticked_ids = await pipeline.evaluate_clock_ticks(
-                    clocks, player_input=body.message, dm_reply=full_reply
+        kgk_snippets = scope.recall_recent(limit=8)
+        combined_snippets: list[str] = []
+        for s in candidate_lore + list(body.memory_snippets) + semantic_snippets + kgk_snippets + catalog_hints:
+            if s and s not in combined_snippets and s not in pinned_lore:
+                combined_snippets.append(s)
+        reranked = await pipeline.rerank_context(body.message, combined_snippets, top_n=6)
+        recalled = pinned_lore + reranked
+        recent_msgs = load_session_messages(db, cid, wid, limit=10, legacy_fallback=_is_legacy_default())
+        history_text = "\n".join(f"{m['role']}: {m['content']}" for m in recent_msgs)
+        snapshot = _snapshot(player_id=body.player_id)
+        _, current_loc = _load_player()
+        director_notes = _load_scoped_director()
+        pruned_notes = director_notes
+        if director_notes is not None and len(director_notes.chapter_summaries) > 4:
+            kept_chapters = await pipeline.rerank_list(
+                body.message, director_notes.chapter_summaries, top_n=4
+            )
+            pruned_notes = director_notes.model_copy(update={"chapter_summaries": kept_chapters})
+
+        local_ctx = scope.recall_local_world_context(current_loc, body.message)
+        has_graph_world = any(
+            local_ctx.get(k) for k in ("location_lines", "npc_lines", "faction_lines", "quest_lines")
+        )
+        if has_graph_world:
+            if len(local_ctx.get("faction_lines") or []) > 3:
+                local_ctx["faction_lines"] = await pipeline.rerank_list(
+                    body.message, local_ctx["faction_lines"], top_n=3
                 )
-                active_director = director_notes
-                active_loc = current_loc
-                known_locs = [loc.name for loc in (active_director.locations if active_director else [])]
-                new_loc = None if local_scene or intent == "ooc" else await pipeline.detect_location_change(
+            if len(local_ctx.get("quest_lines") or []) > 3:
+                local_ctx["quest_lines"] = await pipeline.rerank_list(
+                    body.message, local_ctx["quest_lines"], top_n=3
+                )
+            director_text = format_scratchpad_for_prompt(pruned_notes, local_ctx)
+        else:
+            director_text = format_director_notes_for_prompt(pruned_notes)
+
+        # DND-016: only TRIGGERED (not yet resolved) clocks emit consequence directives
+        living_state = load_living_world(db, cid, wid)
+        grounded_block = build_grounded_narration_context(living_state, current_location=current_loc)
+        local_scene = _stoneglass_scene()
+        if local_scene:
+            grounded_block += "\nSTONEGLASS: These objects are physically present: " + ", ".join(f"{e['title']} ({e['kind']})" for e in local_scene["entities"])
+            grounded_block += "\nOnly committed nearby-object interactions or known-route travel can change local clues, creatures, merchant stock, quest status or location. Narrate roleplay freely without claiming an uncommitted clue, reward, combat victory or quest completion."
+            if local_scene["quest"]:
+                grounded_block += f"\nOpening quest status: {local_scene['quest']['status']}"
+            known = load_discovery(db, cid, wid).facts
+            if known:
+                grounded_block += "\nPlayer's discovered facts: " + "; ".join(f.label for f in known[-10:])
+        director_text = (grounded_block + "\n\n" + director_text).strip()
+        observe("recall", semantic_count=len(semantic_snippets), kg_count=len(kgk_snippets), recalled_count=len(recalled), local_graph=has_graph_world)
+
+        triggered_clocks = [
+            c for c in _load_scoped_clocks()
+            if (c.status == "triggered") or (c.completed and c.status == "active")
+        ]
+        if triggered_clocks:
+            cat_lines = "\n".join(
+                f"- {c.label}: {c.consequence or 'The threat strikes immediately and irreversibly!'}"
+                for c in triggered_clocks[:3]
+            )
+            director_text = (
+                "### CONSEQUENCE DUE — RESOLVE ONCE ON SCREEN\n"
+                "These clocks just filled and have NOT been resolved yet:\n"
+                + cat_lines
+                + "\n\n"
+                + director_text
+            ).strip()
+        if not rules_fit and not body.roll_check:
+            director_text = (
+                "RULE FLEXIBILITY: Strict mechanical rules do NOT fit this beat — "
+                "prioritize natural story flow, genre logic, and player agency over forced DCs.\n\n"
+                + director_text
+            ).strip()
+
+        earned_interrupt = False
+        is_quiet_turn = (not should_roll) and intent in ("roleplay", "ooc") and not story_shifted
+        if triggered_clocks:
+            is_quiet_turn = False
+            earned_interrupt = True
+        elif is_quiet_turn and director_notes is not None:
+            earned_interrupt = await pipeline.check_earned_interrupt(
+                player_input=body.message,
+                planned_beats=director_notes.next_beats,
+                secret_twists=director_notes.secret_twists,
+            )
+            if earned_interrupt:
+                is_quiet_turn = False
+
+        steer_parts: list[str] = []
+        mode_hint = REPLY_MODE_HINTS.get(reply_mode)
+        if mode_hint:
+            steer_parts.append(f"MODE ({reply_mode}): {mode_hint}")
+        if reply_mode == "conversation" or intent == "persuade":
+            npc_vibe = await pipeline.pick_npc_voice(player_input=body.message, location=current_loc)
+            if npc_vibe:
+                steer_parts.append(f"NPC VOICE: {npc_vibe}.")
+        if steer_parts:
+            director_text = ("\n".join(steer_parts) + "\n\n" + director_text).strip()
+
+        if earned_interrupt and not triggered_clocks:
+            director_text = (
+                "INTERRUPT NOW: The player just walked into a planned trap, ambush, or twist from your notebook! "
+                "Spring it immediately and naturally — break the quiet.\n\n"
+                + director_text
+            ).strip()
+        elif is_quiet_turn:
+            director_text = (
+                "QUIET TURN: Nothing urgent is happening right now. Reply briefly (2–4 plain, natural sentences) "
+                "and do NOT invent an ambush, alarm, or emergency just to create action.\n\n"
+                + director_text
+            ).strip()
+
+        start_revision, start_branch = rec.revision, rec.branch_generation
+        async def _sse():
+            meta = {
+                "type": "meta",
+                "provisional": True,
+                "turn_id": turn_id,
+                "revision": rec.revision,
+                "intent": intent,
+                "scene_mood": scene_mood,
+                "roll": roll_outcome.model_dump() if roll_outcome else None,
+                "hp": staged_vitals.get("hp"),
+                "max_hp": staged_vitals.get("max_hp"),
+                "damage_taken": damage_taken,
+                "player_dead": player_dead,
+            }
+            yield f"data: {json.dumps(meta)}\n\n"
+            collected: list[str] = []
+            try:
+                async for tok in pipeline.stream_turn(
+                    ruleset=ruleset,
+                    state_snapshot=snapshot,
+                    recalled_snippets=recalled,
+                    history_text=history_text,
                     player_input=body.message,
-                    dm_reply=full_reply,
-                    current_location=current_loc,
-                    known_locations=known_locs,
-                )
-                if new_loc:
-                    active_loc = new_loc
-
-                if active_director is not None and active_director.factions:
-                    combo_low = f"{body.message} {full_reply}".lower()
-                    delta_map = {"warmer": 1, "unchanged": 0, "colder": -1, "hostile": -2}
-                    for fac in active_director.factions:
-                        if fac.name and fac.name.lower() in combo_low:
-                            shift = await pipeline.assess_npc_reaction(
-                                target_name=fac.name,
-                                player_input=body.message,
-                                dm_reply=full_reply,
-                            )
-                            delta = delta_map.get(shift, 0)
-                            if delta:
-                                fac.standing = max(-10, min(10, fac.standing + delta))
-                                staged_events.append((
-                                    "faction_standing",
-                                    f"{fac.name}: {shift}",
-                                    f"Standing shifted by {delta:+d} (now {fac.standing})",
-                                    {"faction": fac.name, "standing": fac.standing},
-                                ))
-
-                prev_dm = next((m["content"] for m in reversed(recent_msgs) if m["role"] == "assistant"), "")
-                stalling = await pipeline.check_is_stalling(
-                    prev_dm_reply=prev_dm,
-                    latest_dm_reply=full_reply,
-                )
-
-                director_updated = False
-                if active_director is not None:
-                    active_director.turn_counter += 1
-                    if stalling or is_quiet_turn or story_shifted or should_replan_director(active_director, intent=intent):
-                        try:
-                            all_refl = scope.recall_episodes_for_reflection(
-                                limit=0,
-                                exclude_episode_ids=set(active_director.compacted_episode_ids),
-                            )
-                            active_director, _compacted = await compact_old_episodes(
-                                llm_router,
-                                notes=active_director,
-                                episodes=all_refl.get("episodes") or [],
-                            )
-                            reflection = {
-                                "visited_locations": all_refl.get("visited_locations") or [],
-                                "episodes": (all_refl.get("episodes") or [])[-8:],
-                            }
-                            active_director, _ = await advance_director_plan(
-                                llm_router,
-                                notes=active_director,
-                                clocks=clocks,
-                                recent_history=history_text,
-                                player_input=body.message,
-                                dm_reply=full_reply,
-                                ruleset=ruleset,
-                                reflection=reflection,
-                            )
-                            director_updated = True
-                        except Exception as exc:
-                            print(f"[Director] Replan skipped ({exc})")
-
-                # The stream releases its initial request lock; do not commit a stale result.
-                if _active_ids() != (cid,wid) or _get_session_rec().revision != start_revision or _get_session_rec().branch_generation != start_branch:
-                    observe("commit", status="failed", reason="scope_or_revision_changed_during_stream")
-                    yield f"data: {json.dumps({'type':'error','turn_id':turn_id,'committed':False,'message':'World changed during narration; retry the turn.'})}\n\n"
-                    return
-                # Only actual committed in-world actions advance time; OOC does not.
-                living_state = load_living_world(db, cid, wid)
-                tick_summary = None
-                # Apply all authoritative SQLite mutations together
-                _push_scoped_undo(f"Turn: {body.message[:40]}", undo_before, commit=False)
-                _save_scoped_character(staged_vitals, commit=False)
-                if new_loc:
-                    _sset("player_location", new_loc, commit=False)
-                    disc = load_discovery(db, cid, wid)
-                    record_discovery(disc, kind="location", key=current_loc, label=current_loc, source="turn", turn_id=turn_id)
-                    record_discovery(disc, kind="location", key=new_loc, label=new_loc, source="turn", turn_id=turn_id)
-                    record_discovery(disc, kind="route", key=route_key(current_loc, new_loc), label=f"{current_loc} ↔ {new_loc}", source="turn", turn_id=turn_id)
-                    save_discovery(db, cid, wid, disc, commit=False)
-                if ticked_ids:
-                    for c in clocks:
-                        if c.id in ticked_ids and not c.completed:
-                            just_triggered = c.tick(1)
-                            if just_triggered:
-                                staged_events.append((
-                                    "clock_triggered",
-                                    f"Clock Filled: {c.label}",
-                                    c.consequence or f"{c.label} reached {c.filled}/{c.segments}.",
-                                    c.model_dump(),
-                                ))
-                    _save_scoped_clocks(clocks, commit=False)
-                for ev_kind, ev_title, ev_detail, ev_payload in staged_events:
-                    _record_scoped_event(ev_kind, ev_title, ev_detail, ev_payload, commit=False)
-                if active_director is not None:
-                    _save_scoped_director(active_director, commit=False)
-                if intent != "ooc":
-                    # Conservative host-owned duration; freeform cannot mint arbitrary elapsed time.
-                    minutes = 2 if intent == "combat" else 5
-                    tick_summary = _advance_gameplay_time(living_state, minutes=minutes, action_id=f"turn:{turn_id}", clocks=clocks)
-                    save_living_world(db, cid, wid, living_state, commit=False)
-                    _save_scoped_clocks(clocks, commit=False)
-                else:
-                    observe("clock", status="skipped", reason="out_of_character")
-                append_session_message(db, cid, wid, "user", body.message, commit=False, legacy_fallback=_is_legacy_default())
-                append_session_message(db, cid, wid, "assistant", full_reply, commit=False, legacy_fallback=_is_legacy_default())
-                new_revision = bump_revision(db, cid, wid, commit=False)
-                turn_rec = TurnRecord(
-                    turn_id=turn_id,
-                    campaign_id=cid,
-                    world_id=wid,
-                    revision=new_revision,
-                    status="committed",
-                    player_id=body.player_id,
-                    player_input=body.message,
-                    dm_reply=full_reply,
                     intent=intent,
-                    location=active_loc,
-                    hp=staged_vitals.get("hp"),
-                    max_hp=staged_vitals.get("max_hp"),
-                    damage_taken=damage_taken,
-                    player_dead=player_dead,
-                    clocks_ticked=ticked_ids,
-                    check_id=pending_check.check_id if pending_check else None,
-                    roll_summary=roll_outcome.summary if roll_outcome else "",
-                    admitted=False,
-                    committed=True,
-                    indexed=False,
-                    projection_errors=[],
+                    roll_outcome=roll_outcome,
+                    director_notes=director_text,
+                ):
+                    collected.append(tok)
+                    yield f"data: {json.dumps({'type': 'token', 'provisional': True, 'turn_id': turn_id, 'text': tok})}\n\n"
+            except Exception as exc:
+                observe("narration", status="failed", error_type=type(exc).__name__)
+                # Leave NO partial authoritative mutation on generation failure
+                upsert_turn_record(
+                    db,
+                    TurnRecord(
+                        turn_id=turn_id,
+                        campaign_id=cid,
+                        world_id=wid,
+                        revision=rec.revision,
+                        status="failed",
+                        player_id=body.player_id,
+                        player_input=body.message,
+                        intent=intent,
+                        committed=False,
+                        error=str(exc),
+                    ),
                 )
-                upsert_turn_record(db, turn_rec, commit=False)
+                yield f"data: {json.dumps({'type': 'error', 'turn_id': turn_id, 'committed': False, 'message': str(exc)})}\n\n"
+                return
 
-                db.commit()
-                observe("commit", revision=new_revision, world_time=living_state.world_time)
-                if tick_summary:
-                    _record_world_tick(tick_summary, "dm_turn")
+            full_reply = "".join(collected).strip()
+            observe("narration", chunks=len(collected))
 
-                # Derived, retryable KG & Vector projections (DND-006)
-                proposal = await evaluate_turn_admission(
-                    player_id=body.player_id,
-                    player_input=body.message,
-                    dm_reply=full_reply,
-                    intent=intent,
-                    location=active_loc,
-                    scene_mood=scene_mood,
-                    roll_summary=roll_outcome.summary if roll_outcome else "",
-                    director_updated=director_updated or bool(ticked_ids),
-                    decision_client=pipeline.decision,
-                )
-                admitted = bool(proposal.promote and proposal.episode is not None)
-                observe("memory_admission", admitted=admitted)
-                indexed = False
-                projection_errors: list[str] = []
-                if admitted and proposal.episode is not None:
-                    kg_ok = scope.record_episode(proposal.episode, revision=new_revision)
-                    if not kg_ok:
-                        err = scope.last_error or "KG episode write failed"
-                        projection_errors.append(err)
-                        enqueue_projection(db, cid, wid, {
-                            "kind": "episode",
-                            "turn_id": turn_id,
-                            "revision": new_revision,
-                            "error": err,
-                            "episode_id": proposal.episode.episode_id,
-                        })
-                    texts = [rec_c.text for rec_c in proposal.episode.channels]
-                    vecs = await pipeline.embed.embed(texts)
-                    if vecs and len(vecs) == len(proposal.episode.channels):
-                        all_vec_ok = True
-                        for rec_c, vec in zip(proposal.episode.channels, vecs):
-                            if vec:
-                                ok = scope.upsert_vector(
-                                    entity_id=rec_c.record_id,
-                                    vector=vec,
-                                    text=rec_c.text,
-                                    model=pipeline.embed.model,
-                                    metadata=rec_c.to_embedding_payload(),
-                                    revision=new_revision,
-                                )
-                                if not ok:
-                                    all_vec_ok = False
-                                    projection_errors.append(scope.last_error or "Vector upsert failed")
-                        indexed = kg_ok and all_vec_ok
-                    elif not kg_ok:
-                        indexed = False
+            # Stage & commit authoritative state AFTER generation completes (DND-003)
+            clocks = _load_scoped_clocks()
+            ticked_ids = await pipeline.evaluate_clock_ticks(
+                clocks, player_input=body.message, dm_reply=full_reply
+            )
+            active_director = director_notes
+            active_loc = current_loc
+            known_locs = [loc.name for loc in (active_director.locations if active_director else [])]
+            new_loc = None if local_scene or intent == "ooc" else await pipeline.detect_location_change(
+                player_input=body.message,
+                dm_reply=full_reply,
+                current_location=current_loc,
+                known_locations=known_locs,
+            )
+            if new_loc:
+                active_loc = new_loc
 
-                observe("memory_projection", status="ok" if indexed else ("warning" if admitted else "skipped"), indexed=indexed, errors=len(projection_errors))
-                turn_rec.admitted = admitted
-                turn_rec.indexed = indexed
-                turn_rec.projection_errors = projection_errors
-                upsert_turn_record(db, turn_rec, commit=True)
+            if active_director is not None and active_director.factions:
+                combo_low = f"{body.message} {full_reply}".lower()
+                delta_map = {"warmer": 1, "unchanged": 0, "colder": -1, "hostile": -2}
+                for fac in active_director.factions:
+                    if fac.name and fac.name.lower() in combo_low:
+                        shift = await pipeline.assess_npc_reaction(
+                            target_name=fac.name,
+                            player_input=body.message,
+                            dm_reply=full_reply,
+                        )
+                        delta = delta_map.get(shift, 0)
+                        if delta:
+                            fac.standing = max(-10, min(10, fac.standing + delta))
+                            staged_events.append((
+                                "faction_standing",
+                                f"{fac.name}: {shift}",
+                                f"Standing shifted by {delta:+d} (now {fac.standing})",
+                                {"faction": fac.name, "standing": fac.standing},
+                            ))
 
-                gov_summary = await _run_governance_after_commit(
-                    event_id=f"WEV-TURN-{turn_id}",
-                    kind="player_action",
-                    title=f"Turn: {body.message[:60]}",
-                    detail=body.message[:200],
-                    location=active_loc,
-                    affected_entities=[body.player_id],
-                    source="dm_turn",
-                    tick_summary=tick_summary,
-                    discoverable=True,
-                )
-                latest_rev = gov_summary["revision"]
-                turn_rec.response_revision = latest_rev
-                upsert_turn_record(db, turn_rec, commit=True)
+            prev_dm = next((m["content"] for m in reversed(recent_msgs) if m["role"] == "assistant"), "")
+            stalling = await pipeline.check_is_stalling(
+                prev_dm_reply=prev_dm,
+                latest_dm_reply=full_reply,
+            )
+
+            director_updated = False
+            if active_director is not None:
+                active_director.turn_counter += 1
+                if stalling or is_quiet_turn or story_shifted or should_replan_director(active_director, intent=intent):
+                    try:
+                        all_refl = scope.recall_episodes_for_reflection(
+                            limit=0,
+                            exclude_episode_ids=set(active_director.compacted_episode_ids),
+                        )
+                        active_director, _compacted = await compact_old_episodes(
+                            llm_router,
+                            notes=active_director,
+                            episodes=all_refl.get("episodes") or [],
+                        )
+                        reflection = {
+                            "visited_locations": all_refl.get("visited_locations") or [],
+                            "episodes": (all_refl.get("episodes") or [])[-8:],
+                        }
+                        active_director, _ = await advance_director_plan(
+                            llm_router,
+                            notes=active_director,
+                            clocks=clocks,
+                            recent_history=history_text,
+                            player_input=body.message,
+                            dm_reply=full_reply,
+                            ruleset=ruleset,
+                            reflection=reflection,
+                        )
+                        director_updated = True
+                    except Exception as exc:
+                        print(f"[Director] Replan skipped ({exc})")
+
+            # The stream releases its initial request lock; do not commit a stale result.
+            if _active_ids() != (cid,wid) or _get_session_rec().revision != start_revision or _get_session_rec().branch_generation != start_branch:
+                observe("commit", status="failed", reason="scope_or_revision_changed_during_stream")
+                yield f"data: {json.dumps({'type':'error','turn_id':turn_id,'committed':False,'message':'World changed during narration; retry the turn.'})}\n\n"
+                return
+            # Only actual committed in-world actions advance time; OOC does not.
+            living_state = load_living_world(db, cid, wid)
+            tick_summary = None
+            # Apply all authoritative SQLite mutations together
+            _push_scoped_undo(f"Turn: {body.message[:40]}", undo_before, commit=False)
+            _save_scoped_character(staged_vitals, commit=False)
+            if new_loc:
+                _sset("player_location", new_loc, commit=False)
+                disc = load_discovery(db, cid, wid)
+                record_discovery(disc, kind="location", key=current_loc, label=current_loc, source="turn", turn_id=turn_id)
+                record_discovery(disc, kind="location", key=new_loc, label=new_loc, source="turn", turn_id=turn_id)
+                record_discovery(disc, kind="route", key=route_key(current_loc, new_loc), label=f"{current_loc} ↔ {new_loc}", source="turn", turn_id=turn_id)
+                save_discovery(db, cid, wid, disc, commit=False)
+            if ticked_ids:
+                for c in clocks:
+                    if c.id in ticked_ids and not c.completed:
+                        just_triggered = c.tick(1)
+                        if just_triggered:
+                            staged_events.append((
+                                "clock_triggered",
+                                f"Clock Filled: {c.label}",
+                                c.consequence or f"{c.label} reached {c.filled}/{c.segments}.",
+                                c.model_dump(),
+                            ))
+                _save_scoped_clocks(clocks, commit=False)
+            for ev_kind, ev_title, ev_detail, ev_payload in staged_events:
+                _record_scoped_event(ev_kind, ev_title, ev_detail, ev_payload, commit=False)
+            if active_director is not None:
+                _save_scoped_director(active_director, commit=False)
+            if intent != "ooc":
+                # Conservative host-owned duration; freeform cannot mint arbitrary elapsed time.
+                minutes = 2 if intent == "combat" else 5
+                tick_summary = _advance_gameplay_time(living_state, minutes=minutes, action_id=f"turn:{turn_id}", clocks=clocks)
+                save_living_world(db, cid, wid, living_state, commit=False)
+                _save_scoped_clocks(clocks, commit=False)
+            else:
+                observe("clock", status="skipped", reason="out_of_character")
+            append_session_message(db, cid, wid, "user", body.message, commit=False, legacy_fallback=_is_legacy_default())
+            append_session_message(db, cid, wid, "assistant", full_reply, commit=False, legacy_fallback=_is_legacy_default())
+            new_revision = bump_revision(db, cid, wid, commit=False)
+            turn_rec = TurnRecord(
+                turn_id=turn_id,
+                campaign_id=cid,
+                world_id=wid,
+                revision=new_revision,
+                status="committed",
+                player_id=body.player_id,
+                player_input=body.message,
+                dm_reply=full_reply,
+                intent=intent,
+                location=active_loc,
+                hp=staged_vitals.get("hp"),
+                max_hp=staged_vitals.get("max_hp"),
+                damage_taken=damage_taken,
+                player_dead=player_dead,
+                clocks_ticked=ticked_ids,
+                check_id=pending_check.check_id if pending_check else None,
+                roll_summary=roll_outcome.summary if roll_outcome else "",
+                admitted=False,
+                committed=True,
+                indexed=False,
+                projection_errors=[],
+            )
+            upsert_turn_record(db, turn_rec, commit=False)
+
+            event_id = f"WEV-TURN-{turn_id}"
+            _stage_followup(revision=new_revision, event_id=event_id, governance=intent != "ooc", turn_id=turn_id,
+                admission={"turn_id": turn_id, "player_id": body.player_id, "player_input": body.message,
+                    "dm_reply": full_reply, "intent": intent, "location": active_loc, "scene_mood": scene_mood,
+                    "roll_summary": roll_outcome.summary if roll_outcome else "",
+                    "director_updated": director_updated or bool(ticked_ids)},
+                kind="player_action", title=f"Turn: {body.message[:60]}", detail=body.message[:200],
+                location=active_loc, affected_entities=[body.player_id], source="dm_turn",
+                tick_summary=tick_summary, discoverable=True)
+            db.commit()
+            observe("commit", revision=new_revision, world_time=living_state.world_time)
+            if tick_summary:
+                _record_world_tick(tick_summary, "dm_turn")
+            gov_summary = await _finish_followup(event_id)
+            latest_rev = gov_summary["revision"]
+            turn_rec = find_turn(db, cid, wid, turn_id) or turn_rec
+            turn_rec.response_revision = latest_rev
+            upsert_turn_record(db, turn_rec)
+            admitted, indexed, projection_errors = turn_rec.admitted, turn_rec.indexed, turn_rec.projection_errors
+            from core.postcommit import load_jobs
+            admission_job = next((j for j in load_jobs(db,cid,wid) if j.event_id == event_id and j.branch == start_branch and j.kind == "admission"), None)
+            memory_reason = admission_job.result.get("reason", "") if admission_job else ""
+            try:
                 chips = await pipeline.suggest_actions(full_reply, ruleset)
-                yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': latest_rev, 'committed': True, 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'hp': staged_vitals.get('hp'), 'max_hp': staged_vitals.get('max_hp'), 'damage_taken': damage_taken, 'player_dead': player_dead, 'memory_promoted': admitted, 'admitted': admitted, 'indexed': indexed, 'projection_errors': projection_errors, 'memory_reason': proposal.reason, 'governance': gov_summary})}\n\n"
+            except Exception as exc:
+                observe("response", status="warning", reason="suggestions_failed", error_type=type(exc).__name__)
+                chips = []
+            yield f"data: {json.dumps({'type': 'done', 'turn_id': turn_id, 'revision': latest_rev, 'committed': True, 'text': full_reply, 'suggested_actions': chips, 'director_updated': director_updated, 'location': active_loc, 'clocks_ticked': ticked_ids, 'hp': staged_vitals.get('hp'), 'max_hp': staged_vitals.get('max_hp'), 'damage_taken': damage_taken, 'player_dead': player_dead, 'memory_promoted': admitted, 'admitted': admitted, 'indexed': indexed, 'projection_errors': projection_errors, 'memory_reason': memory_reason, 'governance': gov_summary})}\n\n"
 
-            return StreamingResponse(_sse(), media_type="text/event-stream")
+        return StreamingResponse(_sse(), media_type="text/event-stream")
 
     @router.post("/world/generate")
     async def world_generate(body: GenerateWorldBody, request: Request):
@@ -2420,13 +2578,16 @@ def build_v2_router(
         cid, wid = _active_ids()
         turns = load_turn_log(db, cid, wid)
         queue = load_projection_queue(db, cid, wid)
+        from core.postcommit import load_jobs, TERMINAL
+        pending = [j for j in load_jobs(db,cid,wid) if j.branch == _get_session_rec().branch_generation and j.kind in ("admission","memory_projection") and j.status not in TERMINAL]
         return {
             "campaign_id": cid,
             "world_id": wid,
             "turns_committed": sum(1 for t in turns if t.committed),
             "turns_admitted": sum(1 for t in turns if t.admitted),
             "turns_indexed": sum(1 for t in turns if t.indexed),
-            "pending_projections": len(queue),
+            "pending_projections": len(queue) + len(pending),
+            "legacy_projection_entries": len(queue),
             "recent_errors": [
                 {"turn_id": t.turn_id, "errors": t.projection_errors}
                 for t in turns[-10:]
@@ -2438,21 +2599,19 @@ def build_v2_router(
     async def retry_projections(request: Request):
         _check_invite_token(request)
         cid, wid = _active_ids()
-        queue = load_projection_queue(db, cid, wid)
-        remaining: list[dict[str, Any]] = []
-        retried = 0
-        for item in queue:
-            retried += 1
-            # Placeholder replay keeps truthful status if store still fails
-            if item.get("kind") == "episode":
-                err = _active_scope().last_error
-                if err:
-                    item["last_retry_error"] = err
-                    remaining.append(item)
-            else:
-                remaining.append(item)
-        save_projection_queue(db, cid, wid, remaining)
-        return {"retried": retried, "remaining": len(remaining)}
+        # Legacy entries lack original episode content; never report them as replayed.
+        legacy = load_projection_queue(db, cid, wid)
+        from core.postcommit import load_jobs, TERMINAL
+        branch = _get_session_rec().branch_generation
+        kinds = {"admission", "memory_projection"}
+        def current():
+            return [j for j in load_jobs(db,cid,wid) if j.branch == branch and j.kind in kinds]
+        before = sum(j.attempts for j in current())
+        await _drain_followup(cid,wid,limit=40,kinds=kinds)
+        after = current()
+        return {"retried": sum(j.attempts for j in after)-before,
+                "remaining": len(legacy)+sum(j.status not in TERMINAL for j in after),
+                "legacy_unrecoverable": len(legacy)}
 
     @router.get("/diagnostics")
     async def get_diagnostics(request: Request):
@@ -3028,12 +3187,11 @@ def build_v2_router(
     async def travel_to_location(body: TravelBody, request: Request):
         _check_invite_token(request)
         cid, wid = _active_ids()
-        async with _lock_registry.get(cid, wid):
-            try:
-                return await _execute_travel_locked(body, cid, wid)
-            except Exception:
-                db.rollback()
-                raise
+        try:
+            return await _execute_travel_locked(body, cid, wid)
+        except Exception:
+            db.rollback()
+            raise
 
     async def _execute_travel_locked(body, cid, wid, *, turn=None):
         if (cid, wid) != _active_ids():
@@ -3107,11 +3265,9 @@ def build_v2_router(
         new_rev = bump_revision(db, cid, wid, commit=False)
         if turn:
             _record_mechanical_turn(turn, new_rev, f"You arrive at {match}. {description}", match, _load_scoped_character() or {})
-        db.commit()
-        observe("commit", revision=new_rev, world_time=living_state.world_time)
-        _record_world_tick(tick_summary, "travel")
-        gov_summary = await _run_governance_after_commit(
-            event_id=f"WEV-TRV-{new_rev}-{match[:16].replace(' ', '_')}",
+        event_id = f"WEV-TRV-{new_rev}-{match[:16].replace(' ', '_')}"
+        _stage_followup(revision=new_rev, turn_id=turn.turn_id if turn else None,
+            event_id=event_id,
             kind="player_action",
             title=f"Traveled to {match}",
             detail=f"Departed {current_loc} and arrived at {match}.",
@@ -3121,6 +3277,10 @@ def build_v2_router(
             tick_summary=tick_summary,
             discoverable=True,
         )
+        db.commit()
+        observe("commit", revision=new_rev, world_time=living_state.world_time)
+        _record_world_tick(tick_summary, "travel")
+        gov_summary = await _finish_followup(event_id)
         if turn:
             turn.response_revision = gov_summary["revision"]
             upsert_turn_record(db, turn)
@@ -3252,7 +3412,7 @@ def build_v2_router(
             "world_time": lw.world_time,
             "rng_seed": lw.rng_seed,
             "pending_events": len(lw.pending_events),
-            "resolved_events": [e.model_dump(exclude={"canon_effect", "branch_generation"}) for e in lw.resolved_events[-15:] if e.discoverable],
+            "resolved_events": [e.model_dump(exclude={"canon_effect", "branch_generation"}) for e in lw.resolved_events[-15:] if e.discoverable and (not e.location or e.location.casefold()==_load_player()[1].casefold())],
             "last_tick_summary": lw.last_tick_summary,
         }
 
@@ -3273,13 +3433,12 @@ def build_v2_router(
         )
         save_living_world(db, cid, wid, lw, commit=False)
         _save_scoped_clocks(clocks, commit=False)
-        rev = bump_revision(db, cid, wid, commit=True) if not summary.get("skipped_duplicate") else _get_session_rec().revision
+        rev = bump_revision(db, cid, wid, commit=False) if not summary.get("skipped_duplicate") else _get_session_rec().revision
         gov_summary: dict[str, Any] = {"skipped": "duplicate_action_id"}
         if not summary.get("skipped_duplicate"):
-            observe("commit", revision=rev, world_time=lw.world_time)
-            _record_world_tick(summary, "world_wait")
-            gov_summary = await _run_governance_after_commit(
-                event_id=f"WEV-WAIT-{action_id[:24]}",
+            event_id = f"WEV-WAIT-{action_id}"
+            _stage_followup(revision=rev,
+                event_id=event_id,
                 kind="clock_consequence",
                 title=f"World advanced +{max(0, body.minutes)}m",
                 detail=f"Time elapsed to {lw.world_time}.",
@@ -3287,7 +3446,13 @@ def build_v2_router(
                 tick_summary=summary,
                 discoverable=False,
             )
+            db.commit()
+            observe("commit", revision=rev, world_time=lw.world_time)
+            _record_world_tick(summary, "world_wait")
+            gov_summary = await _finish_followup(event_id)
             rev = _get_session_rec().revision
+        else:
+            db.rollback()
         return {"ok": True, "revision": rev, "summary": summary, "world_time": lw.world_time, "governance": gov_summary}
 
     @router.get("/world/actors")
@@ -3341,6 +3506,7 @@ def build_v2_router(
         _check_invite_token(request)
         cid, wid = _active_ids()
         lw = load_living_world(db, cid, wid)
+        before_ids={e.event_id for e in lw.resolved_events}
         fac = apply_faction_intervention(
             lw,
             faction_id,
@@ -3351,8 +3517,17 @@ def build_v2_router(
         if fac is None:
             raise HTTPException(status_code=404, detail=f"Faction '{faction_id}' not found.")
         save_living_world(db, cid, wid, lw, commit=False)
-        rev = bump_revision(db, cid, wid, commit=True)
-        return {"ok": True, "revision": rev, "faction": fac.model_dump()}
+        rev = bump_revision(db,cid,wid,commit=False)
+        from core.causal_events import stage_events
+        stage_events(db,cid,wid,branch=_get_session_rec().branch_generation,revision=rev,
+                     events=[e for e in lw.resolved_events if e.event_id not in before_ids])
+        event_id=f"WEV-INTERVENE-{rev}"
+        _stage_followup(revision=rev,event_id=event_id,kind="faction_action",title=f"Intervention: {fac.name}",
+                        location=_load_player()[1],affected_entities=[fac.faction_id],source="player_intervention",
+                        discoverable=True,tick_summary={"delta_minutes":0})
+        db.commit()
+        governance=await _finish_followup(event_id)
+        return {"ok":True,"revision":governance["revision"],"faction":fac.model_dump(),"governance":governance}
 
     @router.get("/world/quests")
     async def get_world_quests(request: Request, include_private: bool = False):
@@ -3439,12 +3614,17 @@ def build_v2_router(
             _save_scoped_character(char, commit=False)
         save_living_world(db, cid, wid, lw, commit=False)
         _save_scoped_clocks(clocks, commit=False)
-        rev = bump_revision(db, cid, wid, commit=True) if not summary.get("skipped_duplicate") else _get_session_rec().revision
+        rev = bump_revision(db, cid, wid, commit=False) if not summary.get("skipped_duplicate") else _get_session_rec().revision
         if not summary.get("skipped_duplicate"):
+            event_id = f"WEV-REST-{action_id}"
+            _stage_followup(revision=rev,event_id=event_id, kind="clock_consequence", title="Party rested", detail=f"Time elapsed to {lw.world_time}.", source="rest", discoverable=False, tick_summary=summary)
+            db.commit()
             observe("commit", revision=rev, world_time=lw.world_time)
             _record_world_tick(summary, "rest")
-            await _run_governance_after_commit(event_id=f"WEV-REST-{action_id}", kind="clock_consequence", title="Party rested", detail=f"Time elapsed to {lw.world_time}.", source="rest", discoverable=False, tick_summary=summary)
+            await _finish_followup(event_id)
             rev = _get_session_rec().revision
+        else:
+            db.rollback()
         return {"ok": True, "kind": body.kind, "hp": char.get("hp"), "max_hp": char.get("max_hp"), "world_time": lw.world_time, "revision": rev, "summary": summary}
 
     @router.post("/encounters/resolve")
@@ -3478,10 +3658,10 @@ def build_v2_router(
             _sset("player_gold", new_gold, commit=False)
             _sset("resolved_encounters", resolved_ids, commit=False)
             _record_scoped_event("encounter", f"Encounter {body.outcome}: {body.encounter_id}", f"XP +{result.xp_awarded}, Gold +{result.gold_awarded}, Damage {result.damage_taken}", result.model_dump(), commit=False)
-            rev = bump_revision(db, cid, wid, commit=True)
-            observe("commit", revision=rev, world_time=load_living_world(db,cid,wid).world_time)
-            gov_summary = await _run_governance_after_commit(
-                event_id=f"WEV-ENC-{body.encounter_id}",
+            rev = bump_revision(db, cid, wid, commit=False)
+            event_id = f"WEV-ENC-{body.encounter_id}"
+            _stage_followup(revision=rev,
+                event_id=event_id,
                 kind="player_action",
                 title=f"Encounter {body.outcome}: {body.encounter_id}",
                 detail=f"XP +{result.xp_awarded}, Gold +{result.gold_awarded}",
@@ -3489,6 +3669,9 @@ def build_v2_router(
                 source="encounter",
                 discoverable=True,
             )
+            db.commit()
+            observe("commit", revision=rev, world_time=load_living_world(db,cid,wid).world_time)
+            gov_summary = await _finish_followup(event_id)
             rev = _get_session_rec().revision
         else:
             rev = _get_session_rec().revision
@@ -4012,6 +4195,27 @@ def build_v2_router(
 
     # ── Hidden Diagnostics Analytics & Trace Timeline (invite-token guarded) ──
 
+    @router.post("/diagnostics/postcommit/retry")
+    async def retry_postcommit(request: Request):
+        from core.postcommit import snapshot
+        _check_diagnostics_access(request)
+        body = await request.json()
+        cid, wid = _active_ids()
+        async with _lock_registry.get(cid, wid):
+            rec = _get_session_rec()
+            if (body.get("campaign_id"), body.get("world_id"), body.get("branch")) != (cid, wid, rec.branch_generation):
+                raise HTTPException(status_code=409, detail="World or branch changed. Reload diagnostics.")
+            await _drain_followup(cid, wid, limit=40)
+            # Refresh committed turn replays for recovered jobs without reapplying actions.
+            from core.postcommit import load_jobs
+            for job in load_jobs(db, cid, wid):
+                if job.branch == rec.branch_generation and job.kind == "governance" and job.status == "completed" and job.payload.get("turn_id"):
+                    turn = find_turn(db, cid, wid, job.payload["turn_id"])
+                    if turn:
+                        turn.response_revision = job.result.get("revision", turn.response_revision or turn.revision)
+                        upsert_turn_record(db, turn)
+            return snapshot(db, cid, wid, rec.branch_generation)
+
     @router.get("/diagnostics/architecture")
     async def diagnostics_architecture(request: Request, limit: int = 40):
         from core.architecture_observer import architecture_snapshot
@@ -4025,6 +4229,10 @@ def build_v2_router(
                                      revision=rec.revision, world_time=load_living_world(db,cid,wid).world_time, limit=limit)
         from core.ecology import ecology_snapshot
         from core.governance.cognition import load_cognition_profiles
+        from core.postcommit import snapshot as postcommit_snapshot
+        snapshot["postcommit"] = postcommit_snapshot(db, cid, wid, rec.branch_generation)
+        from core.causal_events import snapshot as causal_snapshot
+        snapshot["causal_events"] = causal_snapshot(db,cid,wid,rec.branch_generation)
         snapshot["ecology"] = ecology_snapshot(load_living_world(db,cid,wid), load_cognition_profiles(db,cid,wid))
         snapshot["authority"] = {"mode":sw.mode, "config_hash":compute_switch_hash(sw),
                                  "actor":{"configured":sw.actor_authority, "effective":sw.autonomous_owner("actor")},

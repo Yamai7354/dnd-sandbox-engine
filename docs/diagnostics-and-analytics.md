@@ -77,3 +77,11 @@ Override the path with `DND_DIAGNOSTICS_DB` (used by isolated tests to stay in `
 ## Architecture execution inspector
 
 GET /api/v2/diagnostics/architecture exposes scoped, branch-aware trace checkpoints, expected paths and reviewed audit gaps. Chat action resolution distinguishes matched mechanics, clarification, and narrative. The inspector also exposes actor/faction ownership switches, counterfactual comparison and the ecology population/linked-individual view. See [player actions](player-action-resolution.md) and [living world](living-world-runtime.md). Polling is read-only; missing anchors are not proof of success or failure.
+
+### Postcommit execution queue
+
+The Architecture inspector shows job statuses, dependencies, attempts, originating events and errors. Retry unfinished jobs uses an explicit branch-scoped POST; diagnostics polling remains read-only. See [durable execution](postcommit-runtime.md) for transaction and recovery diagrams.
+
+### Causal event distribution
+
+Architecture displays committed event snapshots (including private diagnostics-only rows), their recipient IDs, causal parents/depth, branch, origin and pulse distinction. Initial delivery and follow-on consequence anchors show actual work; only one scheduler selection occurs. See [causal event distribution](causal-event-distribution.md).

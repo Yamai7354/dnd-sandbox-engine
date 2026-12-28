@@ -23,7 +23,7 @@ The Notion research establishes design patterns and records some implementations
 
 ## Current integration update (2026-12-28)
 
-Actor/faction authority is mutually exclusive per gameplay tick; both policies share mechanical handlers and epoch limits. Linked local creature actors have individual cognition fed by typed interaction events. See [living world runtime](living-world-runtime.md) and [unified actions](player-action-resolution.md). The original P6-P10 diagrams and limits below are retained as phase context.
+Actor/faction authority is mutually exclusive per gameplay tick; both policies share mechanical handlers and epoch limits. Linked local creature actors have individual cognition fed by typed interaction events. See [living world runtime](living-world-runtime.md) and [unified actions](player-action-resolution.md). The [durable postcommit queue](postcommit-runtime.md) persists the selected scheduler batch and typed proposals before submission, and completes the dependent projection job separately. The [causal event distribution](causal-event-distribution.md) now delivers resolved world and gateway events to situated recipients and one scheduler batch. The original P6-P10 diagrams and limits below are retained as phase context.
 
 ## Architecture
 

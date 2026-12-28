@@ -4,6 +4,8 @@ Created 2026-12-26; updated 2026-12-27. DND-001–062 are marked Done in this in
 Source: [architecture](../architecture.md) and [sandbox readiness](../sandbox-readiness.md).
 Local Markdown backlog; no Jira/Linear issue creation or external calls.
 
+**Current execution proposal (2026-12-28):** [NOESIS finish plan](../noesis-finish-plan.md) orders the remaining release verification, bounded research and handoff. Once approved by the owner, follow its gates rather than restarting the historical phase sequence; do not mark any ticket done without acceptance evidence.
+
 ## Product goal
 
 An original, persistent narrative sandbox where free-form player decisions produce validated, observable world changes. Keep existing rules, KGK/MAR and AI routing where useful; do not confuse narrative suggestions with committed state.

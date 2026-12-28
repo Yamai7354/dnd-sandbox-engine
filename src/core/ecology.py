@@ -341,6 +341,7 @@ def tick_world_ecology(state, previous_time, current_time, *, living=None):
     interval = current_time // 60
     last = state.get("last_interval", previous_time // 60)
     births = losses = retired = 0
+    changes = {}
     if living is not None:
         for record in state.get("populations",{}).values():
             retired += reconcile_population(living,record)
@@ -348,11 +349,16 @@ def tick_world_ecology(state, previous_time, current_time, *, living=None):
         for key, record in sorted(state.get("populations", {}).items()):
             pop = PopulationState.model_validate(record["population"])
             spec = SpeciesEcology.model_validate(state["species"][pop.species_id])
+            before_count = pop.current_count
             food_delta = (1 if spec.resource_sources else 0) - pop.current_count
             result = apply_scarcity_tick(spec, pop, food_delta=food_delta, preserve_links=living is not None)
             losses += int(result["outcome"] == "declined_scarcity")
             if result["outcome"] == "capacity_available" and pop.current_count:
                 births += int(attempt_population_spawn(spec, pop)[0])
+            if pop.current_count != before_count:
+                change = changes.setdefault(key,{"gains":0,"losses":0,"species":pop.species_id,"location":pop.location_id})
+                change["gains"] += max(0,pop.current_count-before_count)
+                change["losses"] += max(0,before_count-pop.current_count)
             record["population"] = pop.model_dump()
             if living is not None:
                 retired += reconcile_population(living,record)
@@ -361,6 +367,18 @@ def tick_world_ecology(state, previous_time, current_time, *, living=None):
                 record["population"] = pop.model_dump()
             record["behavior"] = resolve_creature_behavior(spec, hp_ratio=1, hunger=1-pop.food_level/10,
                                                            intruder_present=False, intruder_hostile=False)
+    # One situated ecological signal per changed habitat per tick, not one
+    # narrative incident per anonymous birth/death or hourly interval.
+    if living is not None:
+        from .living_world import WorldEvent
+        for key,change in sorted(changes.items()):
+            location=state.get("location_names",{}).get(change["location"],change["location"])
+            loss=change["losses"]>0
+            living.resolved_events.append(WorldEvent(
+                kind="npc_action", title=f"Wildlife scarcity at {location}" if loss else f"Wildlife activity increased at {location}",
+                detail="Signs of reduced wildlife activity are evident." if loss else "Signs of increased wildlife activity are evident.",
+                location=location,affected_entities=[change["species"],change["location"]],source="ecology",
+                status="resolved",resolved_at=current_time,due_time=current_time,discoverable=True))
     processed = max(0, min(interval - last, 24))
     state["last_interval"] = last + processed
     return {"intervals_processed": processed, "backlog_intervals": max(0, interval - state["last_interval"]),

@@ -210,14 +210,9 @@ def handle_transition_quest(db, host_ctx: HostContext, proposal: Proposal, sim: 
         return False, f"invalid_quest_transition:{quest.status}->{new_status}", [], []
     if new_status in ("discovered", "active"):
         quest.is_player_visible = True
-    ev = WorldEvent(
-        due_time=sim.world_time,
-        kind="quest_transition",
-        title=f"Quest {quest.title} -> {new_status}",
-        affected_entities=[quest.quest_id],
-        source=f"agent:{host_ctx.agent_id}",
-        discoverable=quest.is_player_visible,
-    )
+    ev = sim.resolved_events[-1]
+    ev.source = f"agent:{host_ctx.agent_id}"
+    ev.discoverable = quest.is_player_visible
     return True, f"quest_transitioned:{new_status}", [ev], [
         {
             "event_id": ev.event_id,
@@ -642,7 +637,7 @@ def handle_propose_actor_action(db, host_ctx: HostContext, proposal: Proposal, s
         discoverable=False,  # Internal actor intentions stay private
     )
     ev.source = f"agent:{host_ctx.agent_id}"
-    ev.discoverable = False
+    # Preserve public mechanical effects; only the fallback internal intention is private.
     outbox = [
         {
             "event_id": ev.event_id,

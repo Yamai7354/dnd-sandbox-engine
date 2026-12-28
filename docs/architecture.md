@@ -24,13 +24,18 @@ flowchart TB
     TICK --> ECO["Ecology and local creature lifecycle"]
     TICK --> AUTH["Actor/faction authority selection"]
     TICK --> DB[("dnd_state.db: scoped canonical state")]
+    TICK --> CAUSE["Causal event ledger: actual facts and neutral pulses"]
+    CAUSE --> DB
     COMP --> DB
-    DB --> GOV["Governance: cognition, scheduler, domain proposals"]
+    DB --> QJ["Durable postcommit jobs"]
+    QJ --> DIST["Situated causal event distribution"]
+    DIST --> GOV["Governance: cognition, one scheduler batch, domain proposals"]
     GOV --> GW["Typed transaction gateway"]
     GW --> DB
+    GW -->|"Committed child events"| CAUSE
     GW --> O["Durable KG outbox"]
     O --> KG[("KGK: world and campaign graph")]
-    TURN -.-> MEM["Postcommit narrative memory projection"]
+    QJ --> MEM["Postcommit narrative memory admission / projection"]
     MEM --> KG
     MEM -.-> Q[("Optional Qdrant")]
     KG --> CTX
@@ -40,7 +45,7 @@ flowchart TB
     API -.-> SPEECH["Optional ElevenLabs speech"]
 ```
 
-See [player action resolution](player-action-resolution.md) for action and
+See [causal event distribution](causal-event-distribution.md) for recipient and batch boundaries, [player action resolution](player-action-resolution.md) for action and
 travel sequences, [agent governance](agent-governance.md) for proposal
 authority and [living world](living-world-runtime.md) for time, ecology and
 individuals. [World Genesis](world-genesis.md) describes design and compiler
@@ -70,7 +75,7 @@ sequenceDiagram
     M-->>A: Narration tokens
     A-->>U: Provisional tokens
     A->>A: Stage damage, story clocks, elapsed tick (non-OOC)
-    A->>S: Atomic turn record, world state and revision
+    A->>S: Atomic turn record, world state, revision and pending jobs
     A->>M: Episode admission and projection after commit
     A->>G: Committed-event dispatch
     A-->>U: done (final revision and projection status)
@@ -96,8 +101,7 @@ rejected. In a local scene, narration cannot set authoritative location.
 | Browser localStorage | UI preferences, not authoritative simulation |
 
 Named snapshots/undo preserve scoped gameplay state and cognition according to
-the session-store contract. Derived projections and postcommit completion do
-not form one atomic cross-database transaction. Do not consider diagnostics
+the session-store contract. Postcommit work is queued atomically and recoverable via scoped retries; derived projections still do not form an atomic cross-database transaction. See [durable execution](postcommit-runtime.md). Do not consider diagnostics
 coverage proof of applied mechanics.
 
 ## Runtime services
